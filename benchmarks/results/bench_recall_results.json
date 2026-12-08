@@ -1,0 +1,125 @@
+{
+  "dataset": "Qdrant/dbpedia-entities-openai3-text-embedding-3-small-1536-100K",
+  "n_db": 99000,
+  "n_queries": 1000,
+  "dim": 1536,
+  "fp32_mib": 580.08,
+  "isotropy": {
+    "raw_kurtosis": 259.181,
+    "paley2_kurtosis": 2.652,
+    "raw_mean_max_z": 24.984,
+    "paley2_mean_max_z": 3.186
+  },
+  "results": [
+    {
+      "method": "SQ8 (Scalar INT8, no rotation)",
+      "bits_eff": 8.01,
+      "compression": 3.99,
+      "ram_mib_99k": 145.2,
+      "encode_s": 0.97,
+      "R@1": 93.7,
+      "R@10": 95.2,
+      "R@10_rerank100": 100.0,
+      "R@100": 96.38
+    },
+    {
+      "method": "SQ4 Naive (INT4, no rotation)",
+      "bits_eff": 4.01,
+      "compression": 7.98,
+      "ram_mib_99k": 72.7,
+      "encode_s": 0.55,
+      "R@1": 4.4,
+      "R@10": 6.56,
+      "R@10_rerank100": 20.47,
+      "R@100": 9.8
+    },
+    {
+      "method": "Binary Naive (1-bit, no rotation)",
+      "bits_eff": 1.0,
+      "compression": 32.0,
+      "ram_mib_99k": 18.1,
+      "encode_s": 0.34,
+      "R@1": 71.5,
+      "R@10": 74.11,
+      "R@10_rerank100": 99.8,
+      "R@100": 75.93
+    },
+    {
+      "method": "Std FWHT 2^k (pad 1536->2048) 4-bit",
+      "bits_eff": 5.344,
+      "compression": 5.99,
+      "ram_mib_99k": 96.9,
+      "encode_s": 7.25,
+      "R@1": 95.0,
+      "R@10": 95.04,
+      "R@10_rerank100": 100.0,
+      "R@100": 96.01
+    },
+    {
+      "method": "OURS Paley-II Sph-4bit (S63 sg=64)",
+      "bits_eff": 4.25,
+      "compression": 7.53,
+      "ram_mib_99k": 77.0,
+      "encode_s": 5.01,
+      "R@1": 87.5,
+      "R@10": 90.24,
+      "R@10_rerank100": 100.0,
+      "R@100": 92.12
+    },
+    {
+      "method": "OURS Paley-II Sph-4bit (1-scale, 8x)",
+      "bits_eff": 4.01,
+      "compression": 7.98,
+      "ram_mib_99k": 72.7,
+      "encode_s": 6.26,
+      "R@1": 94.0,
+      "R@10": 94.65,
+      "R@10_rerank100": 100.0,
+      "R@100": 95.4
+    },
+    {
+      "method": "OURS Paley-II PURE (no flip) 4-bit",
+      "bits_eff": 4.01,
+      "compression": 7.98,
+      "ram_mib_99k": 72.7,
+      "encode_s": 5.42,
+      "R@1": 92.6,
+      "R@10": 94.23,
+      "R@10_rerank100": 100.0,
+      "R@100": 95.4
+    },
+    {
+      "method": "OURS Paley-II Sph-3bit (1-scale, 10.6x)",
+      "bits_eff": 3.01,
+      "compression": 10.63,
+      "ram_mib_99k": 54.6,
+      "encode_s": 4.27,
+      "R@1": 89.0,
+      "R@10": 89.71,
+      "R@10_rerank100": 100.0,
+      "R@100": 91.25
+    },
+    {
+      "method": "OURS Paley-II Sph-2bit (1-scale, 15.9x)",
+      "bits_eff": 2.01,
+      "compression": 15.92,
+      "ram_mib_99k": 36.4,
+      "encode_s": 3.31,
+      "R@1": 76.3,
+      "R@10": 80.55,
+      "R@10_rerank100": 99.99,
+      "R@100": 82.62
+    },
+    {
+      "method": "OURS Paley-II Sph-1bit (RaBitQ, 31.7x)",
+      "bits_eff": 1.01,
+      "compression": 31.67,
+      "ram_mib_99k": 18.3,
+      "encode_s": 1.48,
+      "R@1": 52.6,
+      "R@10": 59.86,
+      "R@10_rerank100": 96.79,
+      "R@100": 62.0
+    }
+  ]
+}

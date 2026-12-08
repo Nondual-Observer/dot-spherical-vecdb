@@ -1,0 +1,41 @@
+DOT Spherical VecDB Non-Commercial Research License v1.0
+Copyright (c) 2026 Igor M. Zhuk (Nondual-Observer, ORCID: 0009-0003-1670-8388). All rights reserved.
+
+1. Definitions
+"Licensor" means Igor M. Zhuk (Nondual-Observer), the copyright and patent rights holder.
+"Work" means the DOT Spherical VecDB software, source code, C++ SIMD kernels, Paley Type-II
+orthogonal transforms, spherical quantization codebooks, indexing/search algorithms, benchmarks,
+and documentation in this repository.
+"Commercial Use" means any use of the Work, directly or indirectly, intended for or directed toward
+commercial advantage or monetary compensation, including without limitation: (a) distributing or
+embedding the Work in commercial or monetized applications, vector databases, SDKs, or hardware;
+(b) offering hosted search, RAG, SaaS, API, or cloud services using the Work; or (c) internal
+business or corporate production deployment.
+
+2. Grant of Non-Commercial Research License
+Subject to the terms and conditions of this License, Licensor hereby grants You a revocable,
+non-exclusive, non-transferable, royalty-free copyright license to use, copy, and evaluate the Work
+solely for personal, academic, educational, and non-commercial research purposes, provided that all
+copies or substantial portions of the Work retain this License and all copyright and patent notices.
+
+3. Prohibition of Commercial Use
+Commercial Use of the Work (or any derivative work thereof) is strictly prohibited without a separate
+prior written commercial license agreement with Licensor.
+
+4. Patent Reservation: No Commercial Patent Grant
+No patent license is granted for commercial use.
+All patent rights, pending or future patent applications (including Russian Patent Application
+No. 2026138011, priority date December 6, 2026), and inventions embodied in or practiced by the Work
+are expressly reserved by Licensor. Nothing in this License shall be construed as granting, by
+implication, estoppel, exhaustion, or otherwise, any license or right under any patent of Licensor
+for any Commercial Use, or to make, have made, use, sell, offer for sale, host, or import the Work
+commercially. Any limited permission to practice patent claims necessary to run the Work applies
+strictly to non-commercial research evaluation under Section 2 and terminates immediately upon any
+breach of this License or any patent assertion against Licensor.
+
+5. Disclaimer of Warranty and Limitation of Liability
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NON-INFRINGEMENT. IN NO EVENT SHALL LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
+THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.

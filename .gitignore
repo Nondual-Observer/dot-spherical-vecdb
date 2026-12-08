@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.dylib
+*.so
+*.dll
+*.o
+build/
+data/
+.DS_Store
+._*
+.venv/

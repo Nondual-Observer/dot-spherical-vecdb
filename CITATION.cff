@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "DOT Spherical VecDB: Training-Free Paley Type-II Orthogonal Spherical Vector Codec and Single-Register Zero-Unpack SIMD Engine"
+message: "If you use this software or benchmarks in academic research, please cite it as below."
+type: software
+authors:
+  - family-names: "Zhuk"
+    given-names: "Igor M."
+    orcid: "https://orcid.org/0009-0003-1670-8388"
+version: "1.0.0"
+doi: "10.5281/zenodo.24958496"
+date-released: "2026-12-09"
+repository-code: "https://github.com/Nondual-Observer/dot-spherical-vecdb"
+license-url: "./LICENSE"
+keywords:
+  - vector-database
+  - approximate-nearest-neighbor
+  - spherical-quantization
+  - paley-hadamard-matrix
+  - arm-neon
+  - avx2
+  - zero-unpack-simd
+  - distinction-observable-theory
+notes: "Patent Pending: Russian Patent Application No. 2026138011 (priority date 2026-12-06). Non-Commercial Research License: No patent license is granted for commercial use."

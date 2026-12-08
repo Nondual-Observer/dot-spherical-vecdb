@@ -1,0 +1,55 @@
+{
+  "hardware": "Apple Silicon M1 Max CPU (ARM64 NEON, 0 GPU)",
+  "dim": 1536,
+  "paley2_factorization": "H_12 x H_128 (0% padding vs +33.3% std FWHT)",
+  "n_real_db": 99000,
+  "build_sec_99k": 5.21,
+  "build_vec_per_sec": 19019.6,
+  "ram_mib_99k": {
+    "fp32": 580.1,
+    "sph4": 72.7,
+    "sph1": 18.3
+  },
+  "neon_int8lut_accuracy_1000q": {
+    "R@1": 94.3,
+    "R@10": 94.71,
+    "R@10_rerank100": 100.0,
+    "R@100": 95.38
+  },
+  "neon_batch_1000q_99k_qps": 1336.0,
+  "latency_99k": {
+    "fp32_neon_8t": {
+      "median_ms": 7.613,
+      "p95_ms": 8.918,
+      "qps": 131.4
+    },
+    "sph4_neon_1t": {
+      "median_ms": 3.059,
+      "p95_ms": 3.629,
+      "qps": 326.9
+    },
+    "sph4_neon_8t": {
+      "median_ms": 1.276,
+      "p95_ms": 1.694,
+      "qps": 784.0
+    },
+    "sph1_neon_8t": {
+      "median_ms": 0.608,
+      "p95_ms": 0.882,
+      "qps": 1644.8
+    }
+  },
+  "latency_1m": {
+    "sph4_1m_8t": {
+      "median_ms": 8.099,
+      "p95_ms": 8.811,
+      "qps": 123.5
+    },
+    "sph1_1m_8t": {
+      "median_ms": 2.777,
+      "p95_ms": 4.89,
+      "qps": 360.2
+    },
+    "sph4_1m_batch64_8t_qps": 128.4
+  }
+}
