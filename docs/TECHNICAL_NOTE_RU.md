@@ -2,6 +2,7 @@
 
 **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388))  
 **Документ:** Техническая спецификация DOT Spherical VecDB · **English version:** [TECHNICAL_NOTE_EN.md](TECHNICAL_NOTE_EN.md)  
+**Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo v2.2.0: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
 **Теоретическая основа (ТНР):** *Теория Наблюдаемого Различения* ([Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
 **Патентная заявка РФ (ФИПС):** № 2026138011 (приоритет 06.12.2026).
 
@@ -88,3 +89,4 @@ $$M_{\text{bytes}} = N \cdot \left(\frac{D}{2} + 2\right).$$
 2. S. P. Lloyd (1982). *Least squares quantization in PCM*. IEEE Transactions on Information Theory, 28(2), 129-137. [DOI: 10.1109/TIT.1982.1056489](https://doi.org/10.1109/TIT.1982.1056489).
 3. Жук И. М. (2026). *Теория Наблюдаемого Различения (ТНР), Тома I и II*. [Hexagon Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643).
 4. Жук И. М. (2026). *4-битная модель Cuckoo v2 на базе Qwen3.8-27B*. [GitHub: Nondual-Observer/cuckoo-v2](https://github.com/Nondual-Observer/cuckoo-v2).
+5. Жук И. М. (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases (v2.2)*. [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862).

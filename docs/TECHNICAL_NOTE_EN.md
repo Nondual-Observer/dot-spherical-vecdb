@@ -2,6 +2,7 @@
 
 **Author:** Igor M. Zhuk ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388))  
 **Document:** Technical Specification for DOT Spherical VecDB · **Русская версия:** [TECHNICAL_NOTE_RU.md](TECHNICAL_NOTE_RU.md)  
+**Preprint:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo v2.2.0: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
 **Theoretical Foundation (DOT):** *Distinction-Observable Theory* ([Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
 **Patent Application (FIPS, RU):** No. 2026138011 (priority date December 6, 2026).
 
@@ -88,3 +89,4 @@ Streamed in 25,000 to 50,000 row chunks on Apple M1 Max CPU (8 threads, exact st
 2. S. P. Lloyd (1982). *Least squares quantization in PCM*. IEEE Transactions on Information Theory, 28(2), 129-137. [DOI: 10.1109/TIT.1982.1056489](https://doi.org/10.1109/TIT.1982.1056489).
 3. I. M. Zhuk (2026). *Distinction-Observable Theory (DOT), Parts I and II*. [Hexagon Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643).
 4. I. M. Zhuk (2026). *Cuckoo v2: 4-Bit Spherical Build of Qwen3.8-27B*. [GitHub: Nondual-Observer/cuckoo-v2](https://github.com/Nondual-Observer/cuckoo-v2).
+5. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases (v2.2)*. [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862).

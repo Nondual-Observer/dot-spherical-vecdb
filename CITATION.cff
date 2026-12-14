@@ -22,13 +22,14 @@ keywords:
   - "distinction-observable-theory"
 references:
   - type: article
-    title: "Dataset-Free Zero-Padding Orthogonal Spherical Quantization for Non-Power-of-Two Vector Databases via Paley Type-II Transforms"
+    title: "Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases (v2.2)"
     authors:
       - family-names: "Zhuk"
         given-names: "Igor M."
         orcid: "https://orcid.org/0009-0003-1670-8388"
     year: 2026
-    doi: "10.5281/zenodo.24958496"
+    doi: "10.5281/zenodo.25182862"
+    url: "https://hexagonmath.org/abs/2612.00749v1"
   - type: book
     title: "Distinction Observable Theory (DOT), Volumes I-II"
     authors:
