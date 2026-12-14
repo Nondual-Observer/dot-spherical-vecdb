@@ -76,16 +76,15 @@ def load_openai_3072(max_rows: int = 40_000) -> np.ndarray:
 
 
 def exact_gt_mps(Q: np.ndarray, DB: np.ndarray, k: int = 100) -> np.ndarray:
-    dev = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
-    Xt = torch.from_numpy(np.ascontiguousarray(DB, dtype=np.float32)).to(dev)
+    """100% Pure CPU exact FP32 ground truth (0% Metal/MPS GPU)."""
+    k_eff = min(k, len(DB))
     res = []
     for i in range(0, len(Q), 200):
-        Qt = torch.from_numpy(np.ascontiguousarray(Q[i : i + 200], dtype=np.float32)).to(dev)
-        _, idx = torch.topk(Qt @ Xt.T, k=k, dim=1, largest=True, sorted=True)
-        res.append(idx.cpu().numpy())
-    del Xt
-    if dev.type == "mps":
-        torch.mps.empty_cache()
+        sc = np.ascontiguousarray(Q[i : i + 200], dtype=np.float32) @ np.ascontiguousarray(DB, dtype=np.float32).T
+        idx = np.argpartition(-sc, k_eff - 1, axis=1)[:, :k_eff]
+        rsc = np.take_along_axis(sc, idx, axis=1)
+        order = np.argsort(-rsc, axis=1)
+        res.append(np.take_along_axis(idx, order, axis=1))
     return np.concatenate(res, axis=0)
 
 

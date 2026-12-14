@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 import numpy as np
 
-from paley_core import factorize_paley2, paley2_transform
+from paley_core import decompose_paley2, paley2_transform
 from spherical_index import SphericalIndex, _load_neon_lib
 
 
@@ -60,7 +60,11 @@ def recall_at_k(pred: np.ndarray, gt: np.ndarray, k: int) -> float:
 def run_single(db: np.ndarray, queries: np.ndarray, top_k: int, threads: int, metric: str, cascade_m: int) -> None:
     n_db, dim = db.shape
     n_q = queries.shape[0]
-    m_paley, p2 = factorize_paley2(dim)
+    if n_db == 0 or n_q == 0:
+        raise ValueError("Database and queries must be non-empty")
+    k_eff = min(int(top_k), n_db)
+    blocks = decompose_paley2(dim)
+    paley_desc = " + ".join(f"H_{m} x H_{p}" for m, p in blocks)
     pow2_dim = 1 << (dim - 1).bit_length()
     pad_pct = 100.0 * (pow2_dim - dim) / dim
 
@@ -74,66 +78,70 @@ def run_single(db: np.ndarray, queries: np.ndarray, top_k: int, threads: int, me
     idx.add(db)
     t_build = time.perf_counter() - t0
 
-    # Exact FP32 ground truth
-    t0 = time.perf_counter()
-    gt_scores = queries @ db.T
-    gt_idx = np.argpartition(-gt_scores, top_k, axis=1)[:, :top_k]
+    # Exact FP32 ground truth (normalize copies for cosine so unnormalized custom .npy files are scored accurately)
+    if metric == "cosine":
+        db_eval = np.ascontiguousarray(db / np.maximum(np.linalg.norm(db, axis=1, keepdims=True), 1e-12), dtype=np.float32)
+        q_eval = np.ascontiguousarray(queries / np.maximum(np.linalg.norm(queries, axis=1, keepdims=True), 1e-12), dtype=np.float32)
+    else:
+        db_eval = db
+        q_eval = queries
+    gt_scores = q_eval @ db_eval.T
+    gt_idx = np.argpartition(-gt_scores, k_eff - 1, axis=1)[:, :k_eff]
     for i in range(n_q):
         order = np.argsort(-gt_scores[i, gt_idx[i]])
         gt_idx[i] = gt_idx[i, order]
-    t_fp32_np = time.perf_counter() - t0
 
     # Native FP32 exact scan
     lib = _load_neon_lib()
-    out_i = np.empty(top_k, dtype=np.int32)
-    out_s = np.empty(top_k, dtype=np.float32)
+    out_i = np.empty(k_eff, dtype=np.int32)
+    out_s = np.empty(k_eff, dtype=np.float32)
     lat_fp32 = []
     for i in range(min(n_q, 50)):
         t1 = time.perf_counter()
         lib.fp32_search_neon(
-            db.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            db_eval.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             n_db, dim,
-            queries[i].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            top_k, threads,
+            q_eval[i].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            k_eff, threads,
             out_i.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
         lat_fp32.append((time.perf_counter() - t1) * 1000.0)
 
     # Ours 4-bit Zero-Unpack search
-    preds = np.empty((n_q, top_k), dtype=np.int32)
+    preds = np.empty((n_q, k_eff), dtype=np.int32)
     lat_sph4 = []
     for i in range(n_q):
         t1 = time.perf_counter()
-        ids, _ = idx.search(queries[i], top_k=top_k, n_threads=threads)
+        ids, _ = idx.search(queries[i], top_k=k_eff, n_threads=threads)
         lat_sph4.append((time.perf_counter() - t1) * 1000.0)
         preds[i] = ids
 
     r1 = recall_at_k(preds, gt_idx, 1)
-    r10 = recall_at_k(preds, gt_idx, min(10, top_k))
+    r10 = recall_at_k(preds, gt_idx, min(10, k_eff))
     med_fp32 = float(np.median(lat_fp32))
     med_sph4 = float(np.median(lat_sph4))
-    fp32_mib = (n_db * dim * 4) / (1024 ** 2)
-    sph4_mib = (n_db * (dim // 2 + 2)) / (1024 ** 2)
+    fp32_mb = (n_db * dim * 4) / 1e6
+    sph4_mb = (n_db * (dim // 2 + 2)) / 1e6
 
-    print(f"\n--- dim={dim} (Paley-II H_{m_paley} x H_{p2}, pad=0% vs FWHT +{pad_pct:.1f}%) | N={n_db:,} | Q={n_q} | metric={metric} ---")
+    print(f"\n--- dim={dim} (Paley-II {paley_desc}, pad=0% vs FWHT +{pad_pct:.1f}%) | N={n_db:,} | Q={n_q} | metric={metric} ---")
     print(f"  Kurtosis : raw={kurt_raw:.2f} -> Paley-II={kurt_rot:.2f} (ideal sphere=3.00)")
-    print(f"  RAM      : FP32={fp32_mib:.2f} MiB -> Sph-4bit={sph4_mib:.2f} MiB ({fp32_mib/sph4_mib:.2f}x compression)")
+    print(f"  RAM      : FP32={fp32_mb:.2f} MB -> Sph-4bit={sph4_mb:.2f} MB ({fp32_mb/sph4_mb:.2f}x compression)")
     print(f"  Build    : {t_build:.3f}s ({n_db/max(t_build,1e-6):,.0f} vec/s, zero training)")
-    print(f"  Recall   : R@1={r1:.2f}% | R@{min(10, top_k)}={r10:.2f}%")
+    print(f"  Recall   : R@1={r1:.2f}% | R@{min(10, k_eff)}={r10:.2f}%")
     print(f"  Latency  : FP32-C++={med_fp32:.3f} ms ({1000.0/med_fp32:.0f} QPS) | Sph-4bit={med_sph4:.3f} ms ({1000.0/med_sph4:.0f} QPS) | Speedup={med_fp32/med_sph4:.2f}x")
 
     if cascade_m > 0 and n_db > cascade_m:
-        preds_c = np.empty((n_q, top_k), dtype=np.int32)
+        preds_c = np.empty((n_q, k_eff), dtype=np.int32)
         lat_c = []
         for i in range(n_q):
             t1 = time.perf_counter()
-            ids, _ = idx.search_cascade(queries[i], shortlist_m=cascade_m, top_k=top_k, n_threads=threads)
+            ids, _ = idx.search_cascade(queries[i], shortlist_m=cascade_m, top_k=k_eff, n_threads=threads)
             lat_c.append((time.perf_counter() - t1) * 1000.0)
             preds_c[i] = ids
-        rc10 = recall_at_k(preds_c, gt_idx, min(10, top_k))
+        rc10 = recall_at_k(preds_c, gt_idx, min(10, k_eff))
         med_c = float(np.median(lat_c))
-        print(f"  Cascade  : 1b->4b (M={cascade_m}): R@{min(10, top_k)}={rc10:.2f}% | {med_c:.3f} ms ({1000.0/med_c:.0f} QPS)")
+        print(f"  Cascade  : 1b->4b (M={cascade_m}): R@{min(10, k_eff)}={rc10:.2f}% | {med_c:.3f} ms ({1000.0/med_c:.0f} QPS)")
 
 
 def main() -> None:

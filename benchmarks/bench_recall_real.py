@@ -84,18 +84,17 @@ def load_qdrant_openai_1536(max_rows: int = 100_000) -> np.ndarray:
 
 
 def topk_indices_torch(Q: np.ndarray, X: np.ndarray, k: int = 100, batch_q: int = 250) -> np.ndarray:
-    """Fast exact top-k using Apple Silicon MPS (or CPU BLAS fallback)."""
-    dev = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
-    Xt = torch.from_numpy(np.ascontiguousarray(X, dtype=np.float32)).to(dev)
+    """Fast exact top-k using pure CPU BLAS (0% Metal/MPS GPU)."""
+    k_eff = min(k, len(X))
+    Xf = np.ascontiguousarray(X, dtype=np.float32)
     res = []
     for i in range(0, len(Q), batch_q):
-        Qt = torch.from_numpy(np.ascontiguousarray(Q[i : i + batch_q], dtype=np.float32)).to(dev)
-        sim = Qt @ Xt.T
-        _, idx = torch.topk(sim, k=k, dim=1, largest=True, sorted=True)
-        res.append(idx.cpu().numpy())
-    del Xt
-    if dev.type == "mps":
-        torch.mps.empty_cache()
+        Qf = np.ascontiguousarray(Q[i : i + batch_q], dtype=np.float32)
+        sim = Qf @ Xf.T
+        idx = np.argpartition(-sim, k_eff - 1, axis=1)[:, :k_eff]
+        rsc = np.take_along_axis(sim, idx, axis=1)
+        order = np.argsort(-rsc, axis=1)
+        res.append(np.take_along_axis(idx, order, axis=1))
     return np.concatenate(res, axis=0)
 
 

@@ -1,5 +1,6 @@
 # DOT Spherical VecDB: Universal C++17 Build (ARM64 NEON / x86_64 AVX2 / Portable)
 CXX ?= c++
+PYTHON ?= python3
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
@@ -23,24 +24,25 @@ else
   ARCH_FLAGS := -DSPH_FORCE_PORTABLE=1
 endif
 
-CXXFLAGS := -O3 -std=c++17 -pthread $(SHARED) $(ARCH_FLAGS)
+CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread $(SHARED) $(ARCH_FLAGS)
 
 .PHONY: all portable test bench clean
 
 all: $(LIB)
 
-$(LIB): sph_vecdb_neon.cpp
+$(LIB): sph_vecdb_neon.cpp sph_index_ext.hpp
 	$(CXX) $(CXXFLAGS) sph_vecdb_neon.cpp -o $(LIB)
 
-portable: sph_vecdb_neon.cpp
-	$(CXX) -O3 -std=c++17 -pthread $(SHARED) -DSPH_FORCE_PORTABLE=1 sph_vecdb_neon.cpp -o $(LIB)
+portable: sph_vecdb_neon.cpp sph_index_ext.hpp
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread $(SHARED) -DSPH_FORCE_PORTABLE=1 sph_vecdb_neon.cpp -o $(LIB)
 
 test: $(LIB)
-	python3 tests/test_smoke.py
+	$(PYTHON) tests/test_smoke.py
+	$(PYTHON) tests/test_leaderboard_adapters.py
 
 bench: $(LIB)
-	python3 benchmark_cli.py
+	$(PYTHON) benchmark_cli.py
 
 clean:
 	rm -f libsph_vecdb_neon.dylib libsph_vecdb_neon.so libsph_vecdb_neon.dll
-	rm -rf __pycache__ benchmarks/__pycache__ tests/__pycache__
+	rm -rf __pycache__ benchmarks/__pycache__ tests/__pycache__ integrations/*/__pycache__

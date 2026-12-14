@@ -19,13 +19,13 @@ set_target_properties(sph_vecdb_neon PROPERTIES
 )
 
 if(MSVC)
-    target_compile_options(sph_vecdb_neon PRIVATE /O2 /arch:AVX2)
+    target_compile_options(sph_vecdb_neon PRIVATE /O2 /W4 /arch:AVX2)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
-    target_compile_options(sph_vecdb_neon PRIVATE -O3 -march=armv8.2-a+dotprod+fp16)
+    target_compile_options(sph_vecdb_neon PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror -march=armv8.2-a+dotprod+fp16)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-    target_compile_options(sph_vecdb_neon PRIVATE -O3 -mavx2 -mfma -mf16c -mpopcnt)
+    target_compile_options(sph_vecdb_neon PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror -mavx2 -mfma -mf16c -mpopcnt)
 else()
-    target_compile_options(sph_vecdb_neon PRIVATE -O3 -DSPH_FORCE_PORTABLE=1)
+    target_compile_options(sph_vecdb_neon PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror -DSPH_FORCE_PORTABLE=1)
 endif()
 
 find_package(Threads REQUIRED)

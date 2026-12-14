@@ -1,0 +1,46 @@
+float:
+  angular:
+    dot-spherical-hnsw-paley4:
+      docker_tag: ann-benchmarks-dot-spherical-vecdb
+      module: ann_benchmarks.algorithms.dot_spherical_vecdb
+      constructor: DotSphericalVecDB
+      base_args: ["@metric"]
+      run_groups:
+        hnsw-4bit-apl:
+          args:
+            mode: ["hnsw"]
+            M: [12, 16]
+            ef_construction: [100, 160]
+            e8_residual: [false]
+            rerank_k: [0]
+          query_args: [[32, 48, 64, 96, 128, 192, 256]]
+        hnsw-5bit-e8:
+          args:
+            mode: ["hnsw"]
+            M: [16]
+            ef_construction: [128]
+            e8_residual: [true]
+            rerank_k: [80]
+          query_args: [[32, 48, 64, 96, 128, 192, 256]]
+        ivf-4bit-apl:
+          args:
+            mode: ["ivf"]
+            nlist: [512, 1024]
+            e8_residual: [true]
+            rerank_k: [80]
+          query_args: [[8, 16, 24, 32, 48, 64, 96]]
+  ip:
+    dot-spherical-vecdb-mips:
+      docker_tag: ann-benchmarks-dot-spherical-vecdb
+      module: ann_benchmarks.algorithms.dot_spherical_vecdb
+      constructor: DotSphericalVecDB
+      base_args: ["@metric"]
+      run_groups:
+        hnsw-mips-zero-byte:
+          args:
+            mode: ["hnsw"]
+            M: [16]
+            ef_construction: [128]
+            e8_residual: [true]
+            rerank_k: [80]
+          query_args: [[32, 64, 96, 128, 192, 256]]

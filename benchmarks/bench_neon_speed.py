@@ -36,16 +36,15 @@ OUT_JSON = Path(__file__).resolve().parent / "results" / "bench_neon_results.jso
 
 
 def exact_gt_mps(Q: np.ndarray, DB: np.ndarray, k: int = 100) -> np.ndarray:
-    dev = torch.device("mps") if torch.backends.mps.is_available() else torch.device("cpu")
-    Xt = torch.from_numpy(DB).to(dev)
+    """100% Pure CPU exact FP32 ground truth (0% Metal/MPS GPU)."""
+    k_eff = min(k, len(DB))
     res = []
     for i in range(0, len(Q), 250):
-        Qt = torch.from_numpy(Q[i : i + 250]).to(dev)
-        _, idx = torch.topk(Qt @ Xt.T, k=k, dim=1, largest=True, sorted=True)
-        res.append(idx.cpu().numpy())
-    del Xt
-    if dev.type == "mps":
-        torch.mps.empty_cache()
+        sc = Q[i : i + 250] @ DB.T
+        idx = np.argpartition(-sc, k_eff - 1, axis=1)[:, :k_eff]
+        rsc = np.take_along_axis(sc, idx, axis=1)
+        order = np.argsort(-rsc, axis=1)
+        res.append(np.take_along_axis(idx, order, axis=1))
     return np.concatenate(res, axis=0)
 
 
