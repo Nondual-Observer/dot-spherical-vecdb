@@ -10,20 +10,36 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, Optional
 
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if (_REPO_ROOT / "spherical_index.py").exists() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+_HOME_REPO = Path("/home/app/dot-spherical-vecdb")
+if (_HOME_REPO / "spherical_index.py").exists() and str(_HOME_REPO) not in sys.path:
+    sys.path.insert(0, str(_HOME_REPO))
 
 try:
     from ann_benchmarks.algorithms.base import BaseANN  # type: ignore
 except ImportError:
+
     class BaseANN:  # Standalone fallback for offline interface validation
         def done(self) -> None:
             pass
+
+        def get_memory_usage(self) -> Optional[float]:
+            try:
+                import psutil
+
+                return float(psutil.Process().memory_info().rss) / 1024.0
+            except Exception:
+                return None
+
+        def get_additional(self) -> Dict[str, Any]:
+            return {}
+
 
 from spherical_index import SphericalHNSWIndex, SphericalIVFIndex
 
@@ -35,12 +51,12 @@ def _align_dim32(dim: int) -> int:
 class DotSphericalVecDB(BaseANN):
     """
     erikbern/ann-benchmarks compliant wrapper supporting both single-query `query(v, n)`
-    and multi-threaded `--batch` `batch_query(X, n)` execution.
+    (strictly 1-thread per ann-benchmarks rules) and multi-threaded `--batch` `batch_query(X, n)`.
     Zero padding on all dimensions divisible by 32 (128, 256, 384, 512, 768, 960, 1536, 2560, 3072).
     """
 
     def __init__(self, metric: str, method_param: Dict[str, Any]) -> None:
-        if metric in ("angular", "cosine"):
+        if metric in ("angular", "cosine", "normalized"):
             self._metric = "cosine"
         elif metric in ("ip", "dot", "mips"):
             self._metric = "mips"
@@ -62,6 +78,7 @@ class DotSphericalVecDB(BaseANN):
         self._eff_dim = 0
         self._query_param = 64
         self._index: Any = None
+        self._prep_buf: Any = None
         self._batch_res: np.ndarray = np.empty((0, 0), dtype=np.int32)
 
     def _pad_if_needed(self, X: np.ndarray) -> np.ndarray:
@@ -111,31 +128,40 @@ class DotSphericalVecDB(BaseANN):
             self._index.add(Xp, n_threads=self.n_threads)
         else:
             raise ValueError(f"Unknown mode={self.mode!r}; expected 'hnsw' or 'ivf'")
+        self._prep_buf = self._index.new_prepared_buffer(top_k=100)
 
-    def set_query_arguments(self, query_param: Any) -> None:
+    def set_query_arguments(self, query_param: Any, rerank_k: Optional[int] = None) -> None:
         if isinstance(query_param, (tuple, list)):
             self._query_param = int(query_param[0])
             if len(query_param) >= 2:
                 self.rerank_k = int(query_param[1])
         else:
             self._query_param = int(query_param)
+            if rerank_k is not None:
+                self.rerank_k = int(rerank_k)
 
     def query(self, v: np.ndarray, n: int) -> np.ndarray:
         if self._index is None:
             raise RuntimeError("DotSphericalVecDB.query() called before fit()")
-        q = self._pad_if_needed(v)
+        kk = max(1, int(n))
+        if self._prep_buf is None:
+            self._prep_buf = self._index.new_prepared_buffer(top_k=kk)
+        self._prep_buf.stage_raw(v, raw_dim=self._raw_dim)
         if self.mode == "hnsw":
-            ids, _ = self._index.search(q, top_k=n, ef_search=self._query_param, rerank_k=self.rerank_k)
+            nres = self._index.run_prepared_query(
+                self._prep_buf, top_k=kk, ef_search=self._query_param, rerank_k=self.rerank_k
+            )
         else:
-            ids, _ = self._index.search(
-                q,
-                top_k=n,
+            nres = self._index.run_prepared_query(
+                self._prep_buf,
+                top_k=kk,
                 nprobe=self._query_param,
                 prefilter_1bit_m=self.prefilter_1bit_m,
                 rerank_k=self.rerank_k,
                 n_threads=1,
             )
-        return ids[ids >= 0]
+        ids = self._prep_buf.out_idx[:nres]
+        return ids[ids >= 0].copy()
 
     def batch_query(self, X: np.ndarray, n: int) -> None:
         if self._index is None:
@@ -160,6 +186,13 @@ class DotSphericalVecDB(BaseANN):
 
     def get_index_ram_bytes(self) -> int:
         return int(self._index.ram_bytes) if self._index is not None else 0
+
+    def get_additional(self) -> Dict[str, Any]:
+        return {"index_ram_bytes": self.get_index_ram_bytes(), "padded_dim": int(self._eff_dim)}
+
+    def done(self) -> None:
+        self._prep_buf = None
+        self._index = None
 
     def __str__(self) -> str:
         tag = f"M={self.M},efc={self.ef_construction},ef={self._query_param}" if self.mode == "hnsw" else f"C={self.nlist},nprobe={self._query_param}"

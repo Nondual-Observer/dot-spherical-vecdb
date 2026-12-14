@@ -8,7 +8,7 @@
 > **Related Release:** [Cuckoo v2 (Qwen3.8-27B)](https://github.com/Nondual-Observer/cuckoo-v2)  
 > **Patent Pending (FIPS, RU):** Application No. 2026138011 (priority date December 6, 2026). **No patent license is granted for commercial use.**
 
-Data-free, zero-padding orthogonal spherical vector codec and native C++17 search engine with zero external C++ dependencies (ARM64 NEON, x86_64 AVX2, and portable C++17). The engine includes three pure-CPU index layers: flat 4-bit and 1-bit-to-4-bit cascade scan (`SphericalIndex`), multi-probe partitioned inverted file (`SphericalIVFIndex`), and a multi-layer compressed-domain proximity graph built and searched directly on packed 4-bit codes with zero 32-bit vectors in memory (`SphericalHNSWIndex`), plus ready adapters for ann-benchmarks, VectorDBBench, and the SISAP Indexing Challenge.
+Data-free, zero-padding orthogonal spherical vector codec and native C++17 search engine with zero external C++ dependencies (ARM64 NEON, x86_64 AVX2, and portable C++17). The engine includes three pure-CPU index layers: flat 4-bit and 1-bit-to-4-bit cascade scan (`SphericalIndex`), multi-probe partitioned inverted file (`SphericalIVFIndex`), and a multi-layer compressed-domain proximity graph built and searched directly on packed 4-bit codes with zero 32-bit vectors in memory (`SphericalHNSWIndex`), plus ready adapters for VIBE, VectorDBBench, ann-benchmarks, and the SISAP Indexing Challenge.
 
 - **Zero padding across all 256 multiples of 32 up to 8192:** self-inverse Paley Type-II matrices ($H_{12}$ over $\mathbb{F}_5$, $H_{20}$ over $\mathbb{F}_9$, $H_{52}$ over $\mathbb{F}_{25}$, and two-block orthogonal seam factorization) cover 384, 512, 768, 1024, 1408, 1536, 1664, 2560, 3072, 3584, 5120, and 8192 without the 33 – 60% memory waste of dyadic $2^k$ Walsh-Hadamard transforms.
 - **Anisotropic polar cone and lattice residual:** subtracting the global embedding pole into one 16-bit scalar before Paley-II rotation lifts raw 4-bit top-10 recall on real OpenAI 1536d vectors from 94.7% to 96.8%, while an optional 1-bit-per-dimension $E_8$-240 residual reaches 97.3% at 5.03 bits per dimension (still smaller than $2^k$-padded 4-bit codes at 5.34 bits per dimension).
@@ -76,7 +76,7 @@ The build automatically compiles the bit-exact SIMD backend for the host process
 
 ```bash
 make          # builds native ARM64 NEON or x86_64 AVX2 shared library
-make test     # runs smoke suite + ann-benchmarks / VectorDBBench / SISAP adapter tests
+make test     # runs smoke suite + VIBE / VectorDBBench / ann-benchmarks / SISAP adapter tests
 make bench    # runs multi-dimension pure-CPU speed benchmark
 
 # Head-to-head CPU benchmark vs 2^k FWHT, FAISS RaBitQ, USearch, and hnswlib:
@@ -106,7 +106,7 @@ ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 - `paley_core.py`: self-inverse Paley Type-II matrices ($\mathbb{F}_5, \mathbb{F}_9, \mathbb{F}_{25}$), two-block orthogonal seam decomposition, and $E_8$-240 root codebook.
 - `sph_vecdb_neon.cpp` & `sph_index_ext.hpp`: zero-dependency C++17 SIMD kernels, persistent thread pool, `SphIvfIndex`, and `SphHnswIndex`.
 - `spherical_index.py` & `benchmark_cli.py`: Python API for flat, IVF, and HNSW indices plus CLI runner.
-- `integrations/`: drop-in adapters and Dockerfiles for `ann_benchmarks/`, `vectordbbench/`, and `sisap/`.
+- `integrations/`: drop-in adapters and container recipes for VIBE, VectorDBBench, ann-benchmarks, and the SISAP Indexing Challenge.
 - `cards/`, `benchmarks/`, `docs/`, & `tests/`: bilingual canonical charts, reproducible JSON certificates, [Technical Note](docs/TECHNICAL_NOTE_EN.md), and unit tests.
 
 ## Supporting the Research

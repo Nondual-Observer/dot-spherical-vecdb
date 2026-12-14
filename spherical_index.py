@@ -419,6 +419,162 @@ def _encode_chunk_cpp(
     return Y, packed4, alpha4_u16, beta_u16, packed1, alpha1_u16, e8_codes, e8_alpha_u16, raw_fp16_u16
 
 
+class _PreparedQueryBuffer:
+    """
+    Reusable zero-allocation single-query state for low-latency VIBE / ANN runners.
+    Holds pre-cached transform factors (sign-flip, symmetric Paley H_m matrices)
+    and contiguous scratch/output buffers; computes 100% of query math in run().
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        blocks: Tuple[Tuple[int, int], ...],
+        metric: str,
+        use_sign_flip: bool,
+        seed: int,
+        use_apl: bool,
+        mu_pole: Optional[np.ndarray],
+        top_k: int = 10,
+    ) -> None:
+        self.dim = int(dim)
+        self.blocks = blocks
+        self.metric = metric
+        self.use_sign_flip = bool(use_sign_flip)
+        self.seed = int(seed)
+        self.use_apl = bool(use_apl and mu_pole is not None)
+        self.mu_pole = np.ascontiguousarray(mu_pole, dtype=np.float32) if mu_pole is not None else None
+
+        self.sign_flip = (
+            np.ascontiguousarray(get_sign_flip(self.dim, seed=self.seed), dtype=np.float32)
+            if self.use_sign_flip
+            else None
+        )
+        self.block_plans: list[Tuple[int, int, int, Optional[np.ndarray]]] = []
+        off = 0
+        for m, p in self.blocks:
+            blen = m * p
+            Hm = np.ascontiguousarray(build_paley2_matrix(m), dtype=np.float32) if m > 1 else None
+            self.block_plans.append((off, m, p, Hm))
+            off += blen
+
+        self.q_raw = np.empty(self.dim, dtype=np.float32)
+        self.q_unit = np.empty(self.dim, dtype=np.float32)
+        self.q_work = np.empty(self.dim, dtype=np.float32)
+        self.q_rot = np.empty(self.dim, dtype=np.float32)
+        self.q_p1 = np.empty(self.dim // 8, dtype=np.uint8)
+        self.q_raw_ptr = self.q_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.q_unit_ptr = self.q_unit.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.q_work_ptr = self.q_work.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.q_rot_ptr = self.q_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.q_p1_ptr = self.q_p1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+        self.sub_bufs = (
+            [np.empty(m * p, dtype=np.float32) for _, m, p, _ in self.block_plans]
+            if len(self.block_plans) > 1
+            else []
+        )
+        self.sub_ptrs = [b.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) for b in self.sub_bufs]
+
+        self.k_cap = 0
+        self.k_eff = 0
+        self.out_idx = np.empty(0, dtype=np.int32)
+        self.out_sc = np.empty(0, dtype=np.float32)
+        self.out_idx_ptr = self.out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        self.out_sc_ptr = self.out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.ensure_top_k(max(1, int(top_k)))
+
+    def ensure_top_k(self, k: int) -> None:
+        kk = max(1, int(k))
+        if kk > self.k_cap:
+            self.k_cap = kk
+            self.out_idx = np.empty(kk, dtype=np.int32)
+            self.out_sc = np.empty(kk, dtype=np.float32)
+            self.out_idx_ptr = self.out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            self.out_sc_ptr = self.out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.k_eff = kk
+
+    def stage_raw(self, vec: np.ndarray, raw_dim: Optional[int] = None) -> None:
+        q = np.asarray(vec, dtype=np.float32)
+        if q.ndim == 2 and q.shape[0] == 1:
+            q = q[0]
+        if raw_dim is not None and raw_dim < self.dim:
+            if q.ndim != 1 or q.shape[0] != raw_dim:
+                raise ValueError(f"Expected 1D query of length {raw_dim}, got {q.shape}")
+            self.q_raw[:raw_dim] = q
+            self.q_raw[raw_dim:] = 0.0
+        else:
+            if q.ndim != 1 or q.shape[0] != self.dim:
+                raise ValueError(f"Expected 1D query of shape ({self.dim},), got {q.shape}")
+            np.copyto(self.q_raw, q)
+
+    def compute_rotated_query(self, validate_finite: bool = True) -> Tuple[float, float]:
+        if validate_finite and not np.all(np.isfinite(self.q_raw)):
+            raise ValueError("Query contains NaN or Inf")
+        norm2 = float(np.dot(self.q_raw, self.q_raw))
+        if norm2 < 1e-24:
+            self.q_unit.fill(0.0)
+            self.q_rot.fill(0.0)
+            self.q_p1.fill(0)
+            return 0.0, 0.0
+        qnorm = math.sqrt(norm2)
+        inv_norm = np.float32(1.0 / qnorm)
+        np.multiply(self.q_raw, inv_norm, out=self.q_unit)
+        eff_scale = qnorm if self.metric == "mips" else 1.0
+
+        if self.use_apl and self.mu_pole is not None:
+            bq_unit = float(np.dot(self.q_unit, self.mu_pole))
+            if bq_unit > 1.0:
+                bq_unit = 1.0
+            elif bq_unit < -1.0:
+                bq_unit = -1.0
+            np.copyto(self.q_work, self.q_unit)
+            self.q_work -= np.float32(bq_unit) * self.mu_pole
+            u2 = float(np.dot(self.q_work, self.q_work))
+            if u2 < 1e-24:
+                self.q_rot.fill(0.0)
+                self.q_p1.fill(0)
+                return bq_unit * eff_scale, 0.0
+            self.q_work *= np.float32(1.0 / math.sqrt(u2))
+            bq = bq_unit * eff_scale
+            rq_perp = math.sqrt(max(0.0, 1.0 - bq_unit * bq_unit)) * eff_scale
+        else:
+            np.copyto(self.q_work, self.q_raw if self.metric == "mips" else self.q_unit)
+            bq = 0.0
+            rq_perp = 1.0
+
+        if self.sign_flip is not None:
+            self.q_work *= self.sign_flip
+
+        if len(self.block_plans) == 1:
+            _, m, p, Hm = self.block_plans[0]
+            _LIB.sph_fwht_batch_f32(self.q_work_ptr, m, p, 1)
+            if Hm is not None:
+                np.matmul(Hm, self.q_work.reshape(m, p), out=self.q_rot.reshape(m, p))
+            else:
+                np.copyto(self.q_rot, self.q_work)
+        else:
+            for idx_b, (off, m, p, Hm) in enumerate(self.block_plans):
+                blen = m * p
+                sb = self.sub_bufs[idx_b]
+                np.copyto(sb, self.q_work[off : off + blen])
+                _LIB.sph_fwht_batch_f32(self.sub_ptrs[idx_b], m, p, 1)
+                if Hm is not None:
+                    np.matmul(Hm, sb.reshape(m, p), out=self.q_rot[off : off + blen].reshape(m, p))
+                else:
+                    np.copyto(self.q_rot[off : off + blen], sb)
+            len1 = self.block_plans[0][1] * self.block_plans[0][2]
+            len2 = self.block_plans[1][1] * self.block_plans[1][2]
+            _apply_seam_butterfly_inplace(
+                self.q_rot.reshape(1, self.dim),
+                len1,
+                len2,
+                self.seed if self.use_sign_flip else 0,
+                inverse=False,
+            )
+        return bq, rq_perp
+
+
 def _prep_queries_batch(
     queries: np.ndarray,
     dim: int,
@@ -1082,6 +1238,60 @@ class SphericalIVFIndex:
             out_sc *= np.float32(self.mips_norm_scale)
         return out_idx, out_sc
 
+    def new_prepared_buffer(self, top_k: int = 10) -> _PreparedQueryBuffer:
+        """Create a reusable single-query scratch buffer (call outside tight search loops)."""
+        return _PreparedQueryBuffer(
+            self.dim, self.blocks, self.metric, self.use_sign_flip,
+            self.seed, self.use_apl, self.mu_pole, top_k=top_k,
+        )
+
+    def run_prepared_query(
+        self,
+        buf: _PreparedQueryBuffer,
+        top_k: int = 10,
+        nprobe: int = 24,
+        prefilter_1bit_m: int = 0,
+        rerank_k: int = 0,
+        n_threads: int = 1,
+    ) -> int:
+        """Execute full query transform + IVF-Paley4 search into `buf.out_idx[:k]`."""
+        if top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {top_k}")
+        N = self.ntotal
+        if N == 0:
+            return 0
+        k = min(int(top_k), N)
+        buf.ensure_top_k(k)
+        bq, rq_perp = buf.compute_rotated_query(validate_finite=True)
+        need_1b = (prefilter_1bit_m > 0 and self.build_1bit)
+        if need_1b:
+            np.copyto(buf.q_p1, np.packbits(buf.q_rot >= 0.0))
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+        f32p = ctypes.POINTER(ctypes.c_float)
+        q_rerank_ptr = (
+            (buf.q_raw_ptr if self.metric == "mips" else buf.q_unit_ptr)
+            if self.build_fp16_rerank
+            else f32p()
+        )
+        _LIB.sph_ivf_search(
+            self._handle,
+            buf.q_rot_ptr,
+            buf.q_p1_ptr if need_1b else u8p(),
+            q_rerank_ptr,
+            ctypes.c_float(float(bq)),
+            ctypes.c_float(float(rq_perp)),
+            int(nprobe),
+            k,
+            int(prefilter_1bit_m),
+            int(rerank_k),
+            int(n_threads),
+            buf.out_idx_ptr,
+            buf.out_sc_ptr,
+        )
+        if self.metric == "mips" and self.mips_norm_scale != 1.0:
+            buf.out_sc[:k] *= np.float32(self.mips_norm_scale)
+        return k
+
     def search_batch(
         self,
         queries: np.ndarray,
@@ -1335,6 +1545,51 @@ class SphericalHNSWIndex:
         if self.metric == "mips" and self.mips_norm_scale != 1.0:
             out_sc *= np.float32(self.mips_norm_scale)
         return out_idx, out_sc
+
+    def new_prepared_buffer(self, top_k: int = 10) -> _PreparedQueryBuffer:
+        """Create a reusable single-query scratch buffer (call outside tight search loops)."""
+        return _PreparedQueryBuffer(
+            self.dim, self.blocks, self.metric, self.use_sign_flip,
+            self.seed, self.use_apl, self.mu_pole, top_k=top_k,
+        )
+
+    def run_prepared_query(
+        self,
+        buf: _PreparedQueryBuffer,
+        top_k: int = 10,
+        ef_search: int = 64,
+        rerank_k: int = 0,
+    ) -> int:
+        """Execute full query transform + HNSW-Paley4 search into `buf.out_idx[:k]`."""
+        if top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {top_k}")
+        N = self.ntotal
+        if N == 0:
+            return 0
+        k = min(int(top_k), N)
+        buf.ensure_top_k(k)
+        bq, rq_perp = buf.compute_rotated_query(validate_finite=True)
+        f32p = ctypes.POINTER(ctypes.c_float)
+        q_rerank_ptr = (
+            (buf.q_raw_ptr if self.metric == "mips" else buf.q_unit_ptr)
+            if self.build_fp16_rerank
+            else f32p()
+        )
+        _LIB.sph_hnsw_search(
+            self._handle,
+            buf.q_rot_ptr,
+            q_rerank_ptr,
+            ctypes.c_float(float(bq)),
+            ctypes.c_float(float(rq_perp)),
+            int(ef_search),
+            k,
+            int(rerank_k),
+            buf.out_idx_ptr,
+            buf.out_sc_ptr,
+        )
+        if self.metric == "mips" and self.mips_norm_scale != 1.0:
+            buf.out_sc[:k] *= np.float32(self.mips_norm_scale)
+        return k
 
     def search_batch(
         self,
