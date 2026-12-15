@@ -7,7 +7,7 @@ authors:
     given-names: "Igor M."
     orcid: "https://orcid.org/0009-0003-1670-8388"
 version: "2.3.0"
-date-released: "2026-12-15"
+date-released: "2026-12-16"
 url: "https://github.com/Nondual-Observer/dot-spherical-vecdb"
 repository-code: "https://github.com/Nondual-Observer/dot-spherical-vecdb"
 license-url: "https://github.com/Nondual-Observer/dot-spherical-vecdb/blob/main/LICENSE"
@@ -22,13 +22,13 @@ keywords:
   - "distinction-observable-theory"
 references:
   - type: article
-    title: "Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases (v2.2)"
+    title: "Non-Dyadic Paley-Seam Orthogonal Preconditioners, Exact Fourth-Moment Contraction, and Polar-Cone Quantization Bounds on the Unit Sphere (v2.3.0)"
     authors:
       - family-names: "Zhuk"
         given-names: "Igor M."
         orcid: "https://orcid.org/0009-0003-1670-8388"
     year: 2026
-    doi: "10.5281/zenodo.25182862"
+    doi: "10.5281/zenodo.25258596"
     url: "https://hexagonmath.org/abs/2612.00749v1"
   - type: book
     title: "Distinction Observable Theory (DOT), Volumes I-II"

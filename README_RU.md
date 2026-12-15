@@ -1,10 +1,10 @@
 # DOT Spherical VecDB
 
-[![Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.25182862.svg)](https://doi.org/10.5281/zenodo.25182862) [![Hexagon](https://img.shields.io/badge/Hexagon-2612.00749v1-blue.svg)](https://hexagonmath.org/abs/2612.00749v1) [![License](https://img.shields.io/badge/License-Non--Commercial%20Research%20v1.0-orange.svg)](LICENSE)
+[![Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.25258596.svg)](https://doi.org/10.5281/zenodo.25258596) [![Hexagon](https://img.shields.io/badge/Hexagon-2612.00749v1-blue.svg)](https://hexagonmath.org/abs/2612.00749v1) [![License](https://img.shields.io/badge/License-Non--Commercial%20Research%20v1.0-orange.svg)](LICENSE)
 
 **[English README](README.md)** · **[Статья о релизе (RU)](article/ARTICLE_RU.md)** · **[Release Article (EN)](article/ARTICLE_EN.md)** · **[Техническая записка (RU)](docs/TECHNICAL_NOTE_RU.md)** · **[Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)** · **[Лицензия](LICENSE)**
 
-> **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Теория (ТНР):** [Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
+> **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Теория (ТНР):** [Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
 > **Связанный релиз:** [Cuckoo v2 (Qwen3.8-27B)](https://github.com/Nondual-Observer/cuckoo-v2)  
 > **Патентная заявка РФ (ФИПС):** № 2026138011 (приоритет 06.12.2026). **No patent license is granted for commercial use.**
 
@@ -104,7 +104,7 @@ ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
   title        = {DOT Spherical VecDB: Training-Free Paley Type-II Orthogonal Spherical Vector Codec and Zero-Unpack SIMD Engine},
   version      = {2.3.0},
   year         = {2026},
-  doi          = {10.5281/zenodo.25182862},
+  doi          = {10.5281/zenodo.25258596},
   url          = {https://github.com/Nondual-Observer/dot-spherical-vecdb}
 }
 ```

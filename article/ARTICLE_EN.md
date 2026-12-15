@@ -4,7 +4,7 @@
 **Release Date:** December 16, 2026  
 **Document:** Main Release Article for v2.3.0 (architecture, 99K and 1M real CPU benchmarks, method comparison, and limitations)  
 **Related Documents:** [Concise README (EN)](../README.md) · [Technical Note (EN)](../docs/TECHNICAL_NOTE_EN.md) · [Статья о релизе (RU)](ARTICLE_RU.md) · [Preprint Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1)  
-**Repository & Archive:** [GitHub: Nondual-Observer/dot-spherical-vecdb](https://github.com/Nondual-Observer/dot-spherical-vecdb) · [Zenodo DOI: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
+**Repository & Archive:** [GitHub: Nondual-Observer/dot-spherical-vecdb](https://github.com/Nondual-Observer/dot-spherical-vecdb) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
 **Theoretical Foundation (DOT):** *Distinction-Observable Theory* ([Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
 **Patent Application (FIPS, RU):** No. 2026138011 (priority date December 6, 2026).
 
@@ -166,4 +166,4 @@ All charts and tables derive directly from the verified JSON certificates:
 7. J. Gao, Y. Gou, Y. Xu, Y. Yang, C. Long, R. C.-W. Wong (2024). *Practical and Asymptotically Optimal Quantization of High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor Search*. [arXiv:2409.09913](https://arxiv.org/abs/2409.09913).
 8. A. Zandieh, M. Daliri, M. Hadian, V. Mirrokni (2025). *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate*. [arXiv:2504.19874](https://arxiv.org/abs/2504.19874).
 9. E. Jääsaari, V. Hyvönen, M. Ceccarello, T. Roos, M. Aumüller (2025). *VIBE: Vector Index Benchmark for Embeddings*. [arXiv:2505.17810](https://arxiv.org/abs/2505.17810).
-10. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases*. [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862).
+10. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases*. [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596).
