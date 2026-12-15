@@ -1,0 +1,25 @@
+{
+  "hardware": "Apple M1 Max CPU (ARM64 NEON SDOT, 8 performance cores, 0% GPU)",
+  "mmap_startup": {
+    "cohere_768_99k_ivf": {
+      "file_mb": 39.6,
+      "mmap_fast_p50_ms": 0.49,
+      "mmap_crc_p50_ms": 54.54
+    },
+    "openai_1536_99k_ivf": {
+      "file_mb": 78.4,
+      "mmap_fast_p50_ms": 0.81,
+      "mmap_crc_p50_ms": 105.42
+    },
+    "cohere_768_1m_ivf": {
+      "file_mb": 395.2,
+      "mmap_fast_p50_ms": 9.75,
+      "mmap_crc_p50_ms": 539.77
+    },
+    "openai_1536_999k_ivf": {
+      "file_mb": 781.5,
+      "mmap_fast_p50_ms": 17.32,
+      "mmap_crc_p50_ms": 1111.67
+    }
+  }
+}

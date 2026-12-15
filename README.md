@@ -2,112 +2,112 @@
 
 [![Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.25182862.svg)](https://doi.org/10.5281/zenodo.25182862) [![Hexagon](https://img.shields.io/badge/Hexagon-2612.00749v1-blue.svg)](https://hexagonmath.org/abs/2612.00749v1) [![License](https://img.shields.io/badge/License-Non--Commercial%20Research%20v1.0-orange.svg)](LICENSE)
 
-**[Russian README](README_RU.md)** · **[Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)** · **[Техническая записка (RU)](docs/TECHNICAL_NOTE_RU.md)** · **[License](LICENSE)**
+**[Russian README](README_RU.md)** · **[Release Article (EN)](article/ARTICLE_EN.md)** · **[Статья о релизе (RU)](article/ARTICLE_RU.md)** · **[Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)** · **[Техническая записка (RU)](docs/TECHNICAL_NOTE_RU.md)** · **[License](LICENSE)**
 
-> **Author:** Igor M. Zhuk ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Preprint:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo v2.2.0: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Theory (DOT):** [Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
+> **Author:** Igor M. Zhuk ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Preprint:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Theory (DOT):** [Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
 > **Related Release:** [Cuckoo v2 (Qwen3.8-27B)](https://github.com/Nondual-Observer/cuckoo-v2)  
 > **Patent Pending (FIPS, RU):** Application No. 2026138011 (priority date December 6, 2026). **No patent license is granted for commercial use.**
 
-Data-free, zero-padding orthogonal spherical vector codec and native C++17 search engine with zero external C++ dependencies (ARM64 NEON, x86_64 AVX2, and portable C++17). The engine includes three pure-CPU index layers: flat 4-bit and 1-bit-to-4-bit cascade scan (`SphericalIndex`), multi-probe partitioned inverted file (`SphericalIVFIndex`), and a multi-layer compressed-domain proximity graph built and searched directly on packed 4-bit codes with zero 32-bit vectors in memory (`SphericalHNSWIndex`), plus ready adapters for VIBE, VectorDBBench, ann-benchmarks, and the SISAP Indexing Challenge.
+**DOT Spherical VecDB v2.3.0** is a training-free, zero-padding 4-bit spherical vector codec and standalone C++17 search engine with zero external C++ dependencies (ARM64 NEON, x86_64 AVX2, and bit-exact portable C++17 behind a 73-symbol C99 ABI). It provides three pure-CPU search tiers (flat, IVF, and HNSW), 64-byte aligned zero-copy `mmap` persistence (`SVDB3`), and ready adapters for VIBE, VectorDBBench, ann-benchmarks, and SISAP.
 
-- **Zero padding across all 256 multiples of 32 up to 8192:** self-inverse Paley Type-II matrices ($H_{12}$ over $\mathbb{F}_5$, $H_{20}$ over $\mathbb{F}_9$, $H_{52}$ over $\mathbb{F}_{25}$, and two-block orthogonal seam factorization) cover 384, 512, 768, 1024, 1408, 1536, 1664, 2560, 3072, 3584, 5120, and 8192 without the 33 – 60% memory waste of dyadic $2^k$ Walsh-Hadamard transforms.
-- **Anisotropic polar cone and lattice residual:** subtracting the global embedding pole into one 16-bit scalar before Paley-II rotation lifts raw 4-bit top-10 recall on real OpenAI 1536d vectors from 94.7% to 96.8%, while an optional 1-bit-per-dimension $E_8$-240 residual reaches 97.3% at 5.03 bits per dimension (still smaller than $2^k$-padded 4-bit codes at 5.34 bits per dimension).
-- **In-register SIMD lookup and zero-byte MIPS:** the 16-level spherical grid fits inside a single 128-bit SIMD register (`vqtbl1q_s8` / `_mm256_shuffle_epi8`), and inner-product norms fold directly into the existing 16-bit scale with 0 extra bytes per vector.
+- **Zero padding on 256 widths up to 8192:** Paley Type-II orthogonal matrices ($H_{12}, H_{20}, H_{52}$ and a two-block seam) cover 384, 768, 1536, 2560, 3072, 5120, and 8192 with 0% padding waste (saving 25% to 37.5% RAM over dyadic $2^k$ Hadamard transforms).
+- **Compressed-domain speed and polar-cone recall:** all 16 spherical levels sit in one 128-bit SIMD register with zero float unpacking; polar-cone unwarping lifts raw 4-bit recall on real embeddings by 2 – 9 percentage points, and optional 1-bit $E_8$-240 residuals reach 97.3 – 97.5%.
+- **Zero-byte MIPS and `SVDB3` zero-copy `mmap`:** inner-product norms fold into the existing 16-bit scale (0 extra bytes per vector), and persisted indices open via `mmap` in 0.5 – 0.8 ms at 99K and 9.8 – 17.3 ms at 1M vectors (`verify_crc=False`).
 
-Mathematical derivations, SIMD kernel layouts, and quantization ablations are documented in **[the Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)**.
+Full analysis, method comparisons, and limitations live in **[the Release Article (EN)](article/ARTICLE_EN.md)**; mathematical derivations and `SVDB3` layouts live in **[the Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)**.
 
 ## Zero-Padding Memory Footprint
 
 ![Index memory footprint across four embedding widths (EN)](cards/card_vecdb_01_ram_padding_en.png)
 
-Standard fast Hadamard quantizers require dimensions of the form $2^k$ and must pad 768d to 1024, 1536d to 2048, and 2560d to 4096. Paley Type-II factorization ($Q_D = H_m \otimes H_{2^k}$) rotates the native dimension in $O(D \log D)$ operations with zero dummy coordinates, saving 25.0% RAM on 768d, 1536d, and 3072d and 37.5% RAM on 2560d and 5120d.
+*Removing power-of-two padding saves 25.0% RAM on 768d, 1536d, and 3072d and 37.5% on 2560d: one million 1536d vectors fit in 0.77 GB instead of 1.03 GB ($2^k$ FWHT) or 6.14 GB (FP32).*
 
-| Embedding Width | Paley-II Structure | 1M Flat 4-Bit, GB | Savings vs $2^k$ FWHT |
-| :---: | :---: | :---: | :---: |
-| 768 | $H_{12} \otimes H_{64}$ ($\mathbb{F}_5$) | **0.39** | **-25.0%** (vs 0.52) |
-| 1536 | $H_{12} \otimes H_{128}$ ($\mathbb{F}_5$) | **0.77** | **-25.0%** (vs 1.03) |
-| 2560 | $H_{20} \otimes H_{128}$ ($\mathbb{F}_9$) | **1.28** | **-37.5%** (vs 2.05) |
-| 3072 | $H_{12} \otimes H_{256}$ ($\mathbb{F}_5$) | **1.54** | **-25.0%** (vs 2.05) |
-
-## Head-to-Head CPU Benchmarks (OpenAI 1536d, 0 GPU)
+## Head-to-Head CPU Benchmarks (99K OpenAI 1536d)
 
 ![Pareto frontier of query throughput vs top-10 recall on OpenAI 1536d (EN)](cards/card_vecdb_02_pareto_qps_en.png)
 
-On real OpenAI 1536d embeddings (99,000 database vectors and 1,000 test queries on 8 CPU threads), unrotated scalar and 8-bit quantizers lose recall on sharp coordinate spikes (FAISS IVF-SQ4 caps at 77.3%, USearch 8-bit at 84.6%). Compared to $2^k$-padded FWHT HNSW (115 MB) and official Meta FAISS 1.16 rotated RaBitQ 4-bit (93 MB IVF / 102 MB HNSW), DOT Paley-II avoids both power-of-two padding and dense $D \times D$ query matrix multiplications, cutting single-query IVF median latency by 5.5x (0.28 ms vs 1.50 ms) and shifting the compressed Pareto curve upward in speed and memory.
+*Both DOT HNSW and DOT IVF run above both 4-bit Meta FAISS 1.16 RaBitQ curves across 90 – 97.5% recall: at 95.3 – 95.8% R@10, DOT IVF reaches 22,829 QPS (2.96x faster than FAISS IVF-RaBitQ at 7,707 QPS) and DOT HNSW reaches 29,793 QPS (1.78x faster than FAISS HNSW-RaBitQ at 16,698 QPS).*
 
-| Engine (99K OpenAI 1536d) | Index RAM, MB ↓ | Recall@10, % ↑ | Throughput (8T), QPS ↑ |
-| :--- | :---: | :---: | :---: |
-| FAISS IVF-SQ4 (unrotated 4-bit) | 78.4 | 77.3 | 443 |
-| FAISS IVF-PQ (4-bit) | 80.0 | 93.9 | 469 |
-| FAISS IVF-RaBitQ (4-bit) | 93.0 | 95.3 | 6,177 |
-| **DOT IVF-Paley4 (4-bit)** | **78.4** | **95.3** | **8,261** |
-| $2^k$ FWHT HNSW-4bit (pad 2048) | 115.4 | 95.4 | 19,151 |
-| FAISS HNSW-RaBitQ (4-bit) | 101.7 | 95.5 | 18,650 |
-| **DOT HNSW-Paley4 (4-bit)** | **90.0** | **95.3** | **22,133** |
-| **DOT HNSW-Paley4 + E8 (5-bit)** | **109.2** | **97.1** | **11,303** |
-| **DOT HNSW-Paley4 + 16-bit rerank** | **394.2** | **98.1** | **17,580** |
-| hnswlib (32-bit exact baseline) | 622.5 | 99.1 | 2,142 |
+| Engine (99K OpenAI 1536d, 8T CPU) | Memory, MB ↓ | Recall@10, % ↑ | Throughput, QPS ↑ |
+| :--- | ---: | ---: | ---: |
+| FAISS IVF-SQ4 (unrotated 4-bit) | 78.4 | 77.3 | 374 |
+| USearch HNSW (8-bit) | 286.3 | 84.6 | 9,572 |
+| FAISS IVF-RaBitQ (4-bit, nprobe 32) | 93.0 | 95.3 | 7,707 |
+| **DOT IVF-Paley4 (4-bit, nprobe 40)** | **78.4** | **95.8** | **22,829** |
+| FAISS HNSW-RaBitQ (4-bit, ef 160) | 101.7 | 95.5 | 16,698 |
+| $2^k$ FWHT HNSW (4-bit, pad 2048) | 115.5 | 95.1 | 27,417 |
+| **DOT HNSW-Paley4 (4-bit, ef 64)** | **90.1** | **95.3** | **29,793** |
+| **DOT HNSW-Paley4 + E8 (5-bit, ef 160)** | **109.3** | **97.3** | **12,063** |
+| **DOT HNSW-Paley4 + FP16 rerank (ef 48)** | **394.2** | **98.1** | **21,041** |
+| hnswlib HNSW (32-bit exact, ef 160) | 622.5 | 99.1 | 2,156 |
 
-## Million-Vector Scaling and Zero-Byte MIPS (100% Real Embeddings)
+## Million-Vector Scaling and Zero-Byte MIPS
 
 ![Million-vector search throughput and zero-byte MIPS on CPU (EN)](cards/card_vecdb_03_scale_1m_mips_en.png)
 
-Evaluated strictly on genuine million-scale public embeddings with zero synthetic perturbations and 1,000 strictly disjoint real queries per dataset on 8 CPU cores (0% GPU, streamed in 25,000 to 50,000 row chunks):
+*On genuine million-scale corpora (0 synthetic vectors, 0 MB swap), DOT IVF beats FAISS IVF across all 5 points on OpenAI-1536 (2.1x faster at 95.6% recall) and DOT HNSW lifts Cohere-768 recall from 85.6% to 94.2% via polar-cone unwarping. On Cohere-768 IVF at low nprobe 16 and 32, FAISS leads recall by 0.3 – 0.5 pp while trailing 1.7x in QPS; from nprobe 64 upward, DOT leads on every metric.*
 
-| 1M Real Benchmark (8T CPU, 0% GPU) | Index RAM, MB ↓ | Recall@10, % ↑ | Throughput (8T), QPS ↑ |
-| :--- | :---: | :---: | :---: |
-| **OpenAI-1536 (999K DB + 1K Q)** · DOT Flat-Paley4 | **771.2** | **97.2** | 130 |
-| OpenAI-1536 (1M) · FAISS IVF-RaBitQ (4-bit, C=1024) | 823.5 | 95.1 | 1,028 |
-| **OpenAI-1536 (1M)** · **DOT IVF-Paley4 (4-bit, C=1024)** | **781.5** | **95.4** | **1,185** |
-| OpenAI-1536 (1M) · FAISS HNSW-RaBitQ (4-bit, M=12) | 908.9 | 94.0 | 9,519 |
-| **OpenAI-1536 (1M)** · **DOT HNSW-Paley4 (4-bit, M=12)** | **895.5** | **95.2** (93.8 / 95.8) | **9,209** (12,927 / 6,607) |
-| **Cohere-768 (1M DB + 1K Q)** · DOT Flat-Paley4 | **388.0** | **96.5** | 234 |
-| Cohere-768 (1M) · FAISS HNSW-RaBitQ (4-bit, M=12) | 518.7 | 85.6 | 14,623 |
-| **Cohere-768 (1M)** · **DOT HNSW-Paley4 (4-bit, M=12)** | **494.3** | **93.9** (94.5) | **15,753** (11,873) |
-| **Cohere-768 (1M Raw MIPS, 0 B norm)** · **DOT HNSW-Paley4** | **494.3** | **94.4** (95.0) | **17,114** (11,751) |
+| 1M Real Benchmark (8T CPU, 0% GPU) | Memory, MB ↓ | Recall@10, % ↑ | Throughput, QPS ↑ |
+| :--- | ---: | ---: | ---: |
+| OpenAI-1536 · DOT Flat-Paley4 | 771.2 | **97.2** | 353 |
+| OpenAI-1536 · FAISS IVF-RaBitQ (nprobe 96) | 823.5 | 95.1 | 1,594 |
+| **OpenAI-1536 · DOT IVF-Paley4 (nprobe 96)** | **781.5** | **95.6** | **3,402** |
+| OpenAI-1536 · FAISS HNSW-RaBitQ (M 12, ef 240) | 908.9 | 94.0 | 7,605 |
+| **OpenAI-1536 · DOT HNSW-Paley4 (M 12, ef 96 / 240)** | **877.5** | **93.6 / 95.6** | **14,307 / 6,064** |
+| Cohere-768 · FAISS IVF-RaBitQ (nprobe 64) | 424.5 | 95.2 | 3,004 |
+| **Cohere-768 · DOT IVF-Paley4 (nprobe 64)** | **395.1** | **95.4** | **5,608** |
+| Cohere-768 · FAISS HNSW-RaBitQ (M 12, ef 240) | 518.7 | 85.6 | 12,080 |
+| **Cohere-768 · DOT HNSW-Paley4 (M 12, ef 160 / 240)** | **494.4** | **93.4 / 94.2** | **13,072 / 8,163** |
+| **Cohere-768 MIPS (0 B) · DOT HNSW-Paley4 (ef 160)** | **494.4** | **94.4** | **15,128** |
 
-On real OpenAI 1536d (999,000 DB and 1,000 held-out queries from `Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M`, 6.14 GB in FP32), DOT IVF-Paley4 beats FAISS IVF-RaBitQ on memory, recall, and speed simultaneously (781.5 MB vs 823.5 MB, 95.4% vs 95.1%, 1,185 vs 1,028 QPS), while DOT HNSW-Paley4 reaches 95.8% where FAISS HNSW-RaBitQ caps at 94.0% (at matched 93.9% recall, DOT runs at 12,927 QPS and 0.44 ms single-thread latency vs 9,519 QPS and 1.05 ms). On real Cohere-768 (`cohere_medium_1m` from VectorDBBench, 1,000,000 DB and 1,000 queries, natural norms 12.3 – 17.5), APL polar-cone unwarping lifts DOT HNSW-Paley4 to 94.5% vs 85.6% for FAISS HNSW-RaBitQ, and raw 1M Zero-Byte MIPS hits 94.4% at 17,114 QPS (95.0% at 11,751 QPS; IVF 94.1% at 2,608 QPS) with 0 extra bytes per vector.
+*Protocol: Apple M1 Max CPU (8 threads, ARM64 NEON SDOT, 0% GPU), `Qdrant/dbpedia-entities-openai3-*` and VectorDBBench `cohere_medium_1m` against exact streaming FP32 ground truth; certificates in [`bench_leaderboard_head_to_head.json`](benchmarks/results/bench_leaderboard_head_to_head.json) and [`bench_svdb3_mmap_v230.json`](benchmarks/results/bench_svdb3_mmap_v230.json).*
 
-*Protocol: Apple M1 Max CPU (8 threads, ARM64 NEON SDOT, 0% GPU), real `Qdrant/dbpedia-entities-openai3-*` (Hugging Face) and VectorDBBench `cohere_medium_1m` (Cohere Embed v2 Wikipedia) embeddings against exact streaming 32-bit ground truth; raw certificates in [`bench_leaderboard_head_to_head.json`](benchmarks/results/bench_leaderboard_head_to_head.json) and [`bench_pack25_all4.json`](benchmarks/results/bench_pack25_all4.json).*
-
-## Build, Quickstart, and Leaderboard Integrations
-
-The build automatically compiles the bit-exact SIMD backend for the host processor (`arm64_neon_sdot`, `x86_64_avx2_pshufb`, or `portable_cpp17`) under `-Wall -Wextra -Wpedantic -Werror`.
+## Install and Quickstart
 
 ```bash
-make          # builds native ARM64 NEON or x86_64 AVX2 shared library
-make test     # runs smoke suite + VIBE / VectorDBBench / ann-benchmarks / SISAP adapter tests
-make bench    # runs multi-dimension pure-CPU speed benchmark
-
-# Head-to-head CPU benchmark vs 2^k FWHT, FAISS RaBitQ, USearch, and hnswlib:
-python3 benchmarks/bench_leaderboard_head_to_head.py
-
-# SISAP Indexing Challenge runner (HDF5 / NPZ -> 1-based knns):
-python3 integrations/sisap/run_sisap.py --dataset dataset.h5 --mode hnsw --output result.h5
+pip install .          # builds native SIMD extension (ARM64 NEON / x86_64 AVX2 / portable C++17)
+# Or standalone C++17 + test suite:
+make && make test      # compiles shared library with -Werror and runs C++17 & Python tests
 ```
 
 ```python
-from spherical_index import SphericalHNSWIndex, SphericalIVFIndex, SphericalIndex
+from spherical_index import SphericalHNSWIndex, SphericalIVFIndex
 
-# 1. Compressed-domain HNSW graph (0 FP32 vectors in RAM, optional E8-240 residual):
+# 1. Compressed-domain HNSW (0 FP32 vectors in RAM + optional E8-240 residual):
 hnsw = SphericalHNSWIndex(dim=1536, M=16, ef_construction=128, build_e8_residual=True)
 hnsw.add(vectors_fp32, n_threads=8)
 ids, scores = hnsw.search_batch(queries_fp32, top_k=10, ef_search=96, n_threads=8)
 hnsw.save("./my_hnsw_index")
+hnsw_mm = SphericalHNSWIndex.load("./my_hnsw_index", mmap=True)
 
-# 2. Partitioned IVF-Paley4 index (low single-query latency, 1-bit intra-list prefilter):
+# 2. List-major IVF-Paley4 with zero-byte MIPS:
 ivf = SphericalIVFIndex(dim=1536, nlist=256, metric="mips")
 ivf.add(vectors_fp32, n_threads=8)
 ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 ```
 
+For C, C++, Rust, or Go embedding, link against the 73-symbol C99 interface in [`include/dot_sph/c_api.h`](include/dot_sph/c_api.h) or include the project directly via CMake `add_subdirectory`.
+
 ## Repository Structure
 
-- `paley_core.py`: self-inverse Paley Type-II matrices ($\mathbb{F}_5, \mathbb{F}_9, \mathbb{F}_{25}$), two-block orthogonal seam decomposition, and $E_8$-240 root codebook.
-- `include/dot_sph/` & `src/c_api.cpp`: modular C++17 headers (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`) and stable C99 ABI (`c_api.h`).
-- `spherical_index.py` & `benchmark_cli.py`: Python API for flat, IVF, and HNSW indices plus CLI runner.
-- `integrations/`: drop-in adapters and container recipes for VIBE, VectorDBBench, ann-benchmarks, and the SISAP Indexing Challenge.
-- `cards/`, `benchmarks/`, `docs/`, & `tests/`: bilingual canonical charts, reproducible JSON certificates, [Technical Note](docs/TECHNICAL_NOTE_EN.md), and unit tests.
+- `include/dot_sph/` & `src/c_api.cpp`: modular C++17 engine (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`, `thread_pool.hpp`) and stable C99 ABI (`c_api.h`).
+- `spherical_index.py`, `paley_core.py`, & `benchmark_cli.py`: Python SDK, Paley Type-II reference transforms, and CLI benchmark tool.
+- `article/` & `docs/`: full release articles ([EN](article/ARTICLE_EN.md), [RU](article/ARTICLE_RU.md)) and mathematical technical specifications ([EN](docs/TECHNICAL_NOTE_EN.md), [RU](docs/TECHNICAL_NOTE_RU.md)).
+- `integrations/`: ready adapters and container specs for VIBE, VectorDBBench, ann-benchmarks, and SISAP.
+- `cards/`, `benchmarks/`, & `tests/`: canonical charts, reproducible JSON certificates, C++17 unit suites, and Python regression tests.
+
+## Citation
+
+```bibtex
+@software{zhuk2026dotsphericalvecdb,
+  author       = {Zhuk, Igor M.},
+  title        = {DOT Spherical VecDB: Training-Free Paley Type-II Orthogonal Spherical Vector Codec and Zero-Unpack SIMD Engine},
+  version      = {2.3.0},
+  year         = {2026},
+  doi          = {10.5281/zenodo.25182862},
+  url          = {https://github.com/Nondual-Observer/dot-spherical-vecdb}
+}
+```
 
 ## Supporting the Research
 
@@ -121,4 +121,4 @@ This is an independent open research project. Support goes toward compute and on
 
 ## License & Patent Notice
 
-Code, algorithms, and documentation are released under the **DOT Spherical VecDB Non-Commercial Research License v1.0** ([`LICENSE`](LICENSE)) for non-commercial research and personal evaluation only. **No patent license is granted for commercial use.** Covered by pending Russian Patent Application No. 2026138011 (priority date December 6, 2026, FIPS).
+Code, algorithms, `SVDB3` format, and documentation are released under the **DOT Spherical VecDB Non-Commercial Research License v1.0** ([`LICENSE`](LICENSE)) for non-commercial research and personal evaluation only. **No patent license is granted for commercial use.** Covered by pending Russian Patent Application No. 2026138011 (priority date December 6, 2026, FIPS).

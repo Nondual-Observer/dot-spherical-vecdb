@@ -2,112 +2,112 @@
 
 [![Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.25182862.svg)](https://doi.org/10.5281/zenodo.25182862) [![Hexagon](https://img.shields.io/badge/Hexagon-2612.00749v1-blue.svg)](https://hexagonmath.org/abs/2612.00749v1) [![License](https://img.shields.io/badge/License-Non--Commercial%20Research%20v1.0-orange.svg)](LICENSE)
 
-**[English README](README.md)** · **[Техническая записка (RU)](docs/TECHNICAL_NOTE_RU.md)** · **[Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)** · **[Лицензия](LICENSE)**
+**[English README](README.md)** · **[Статья о релизе (RU)](article/ARTICLE_RU.md)** · **[Release Article (EN)](article/ARTICLE_EN.md)** · **[Техническая записка (RU)](docs/TECHNICAL_NOTE_RU.md)** · **[Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)** · **[Лицензия](LICENSE)**
 
-> **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo v2.2.0: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Теория (ТНР):** [Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
+> **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo: 10.5281/zenodo.25182862](https://doi.org/10.5281/zenodo.25182862) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Теория (ТНР):** [Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
 > **Связанный релиз:** [Cuckoo v2 (Qwen3.8-27B)](https://github.com/Nondual-Observer/cuckoo-v2)  
 > **Патентная заявка РФ (ФИПС):** № 2026138011 (приоритет 06.12.2026). **No patent license is granted for commercial use.**
 
-Бездатасетный ортогональный сферический векторный кодек без дополнения нулями и автономный поисковый движок на чистом C++17 без внешних библиотек (ARM64 NEON, x86_64 AVX2 и переносимый C++17). Репозиторий объединяет три уровня чистого CPU-индекса: прямой 4-битный перебор и каскад 1-бит в 4-бит (`SphericalIndex`), кластерный инвертированный индекс с битовым предфильтром (`SphericalIVFIndex`) и многослойный граф близости, который строится и ищет соседей прямо по сжатым 4-битным кодам без хранения 32-битных векторов в оперативной памяти (`SphericalHNSWIndex`), а также готовые адаптеры для VIBE, VectorDBBench, ann-benchmarks и SISAP Indexing Challenge.
+**DOT Spherical VecDB v2.3.0** объединяет бездатасетный сферический 4-битный векторный кодек без дополнения нулями и автономный поисковый движок на чистом C++17 без внешних библиотек (ARM64 NEON, x86_64 AVX2 и битово-эквивалентный переносимый C++17 за стабильным C99-интерфейсом на 73 функции). В комплекте три уровня чистого CPU-поиска (плоский, кластерный IVF и графовый HNSW), бинарный контейнер `SVDB3` с прямым отображением в память (`mmap`) и готовые адаптеры для VIBE, VectorDBBench, ann-benchmarks и SISAP.
 
-- **Нулевой паддинг на всех 256 кратностях 32 до 8192:** самообратные матрицы Пэли второго типа ($H_{12}$ над $\mathbb{F}_5$, $H_{20}$ над $\mathbb{F}_9$, $H_{52}$ над $\mathbb{F}_{25}$ и двухблочный ортогональный шов) покрывают 384, 512, 768, 1024, 1408, 1536, 1664, 2560, 3072, 3584, 5120 и 8192 без потерь 33 – 60% памяти, неизбежных при двоичном преобразовании Уолша-Адамара $2^k$.
-- **Анизотропный полярный конус и решёточный остаток:** вычитание глобального полюса базы в один 16-битный скаляр до поворота Пэли II поднимает полноту R@10 чистого 4-битного кода на реальных векторах OpenAI 1536d с 94,7% до 96,8%, а добавление 1-битного на координату остатка по решётке $E_8$-240 доводит её до 97,3% при расходе 5,03 бит на координату (компактнее 4-битного $2^k$ FWHT с его 5,34 бит из-за паддинга).
-- **Поиск на месте в одном регистре и MIPS за 0 лишних байт:** 16-уровневая сетка целиком помещается в один 128-битный SIMD-регистр (`vqtbl1q_s8` / `_mm256_shuffle_epi8`), а нормы ненормированных векторов для поиска по скалярному произведению вплавляются в базовый 16-битный множитель без увеличения индекса.
+- **Нулевой паддинг на 256 ширинах до 8192:** ортогональные матрицы Пэли II ($H_{12}, H_{20}, H_{52}$ и двухблочный шов) покрывают 384, 768, 1536, 2560, 3072, 5120 и 8192 без пустых координат, экономя 25 – 37,5% памяти против двоичного $2^k$ FWHT.
+- **Поиск на месте и полярный конус:** 16 уровней сетки хранятся в одном 128-битном SIMD-регистре без распаковки во float; вычитание полярного конуса поднимает полноту 4-битного поиска на 2 – 9 п.п., а опциональный 1-битный остаток $E_8$-240 доводит её до 97,3 – 97,5%.
+- **MIPS за 0 байт и быстрый старт `SVDB3`:** нормы векторов для скалярного произведения вплавляются в базовый 16-битный масштаб (0 лишних байт), а открытие индекса через `mmap` занимает 0,5 – 0,8 мс на 99K и 9,8 – 17,3 мс на 1M векторов (`verify_crc=False`).
 
-Подробные выводы, устройство SIMD-ядер и таблицы абляций собраны в **[Технической записке (RU)](docs/TECHNICAL_NOTE_RU.md)**.
+Полный разбор архитектуры, сравнение с близкими методами и ограничения собраны в **[Статье о релизе (RU)](article/ARTICLE_RU.md)**, а формулы и разметка `SVDB3` вынесены в **[Техническую записку (RU)](docs/TECHNICAL_NOTE_RU.md)**.
 
-## Память индекса без дополнения нулями
+## Память без дополнения нулями
 
 ![Объём памяти на миллион векторов на четырёх размерностях (RU)](cards/card_vecdb_01_ram_padding_ru.png)
 
-Классические быстрые преобразования Адамара работают только на степенях двойки $2^k$ и вынуждены раздувать размерность 768 до 1024, 1536 до 2048, а 2560 до 4096 пустыми нулями. Факторизация Пэли II ($Q_D = H_m \otimes H_{2^k}$) вращает родную размерность за $O(D \log D)$ операций без фиктивных координат, экономя 25,0% оперативной памяти на 768d, 1536d и 3072d и 37,5% на 2560d и 5120d.
+*Отказ от двоичного дополнения экономит 25,0% ОЗУ на 768d, 1536d и 3072d и 37,5% на 2560d: миллион векторов 1536d занимает 0,77 ГБ вместо 1,03 ГБ ($2^k$ FWHT) и 6,14 ГБ (FP32).*
 
-| Размерность | Факторизация Пэли II | 1 млн в 4-бите, ГБ | Экономия к $2^k$ FWHT |
-| :---: | :---: | :---: | :---: |
-| 768 | $H_{12} \otimes H_{64}$ ($\mathbb{F}_5$) | **0,39** | **-25,0%** (против 0,52) |
-| 1536 | $H_{12} \otimes H_{128}$ ($\mathbb{F}_5$) | **0,77** | **-25,0%** (против 1,03) |
-| 2560 | $H_{20} \otimes H_{128}$ ($\mathbb{F}_9$) | **1,28** | **-37,5%** (против 2,05) |
-| 3072 | $H_{12} \otimes H_{256}$ ($\mathbb{F}_5$) | **1,54** | **-25,0%** (против 2,05) |
-
-## Прямое сравнение на CPU (OpenAI 1536d, 0 GPU)
+## Прямое сравнение на CPU (99K OpenAI 1536d)
 
 ![Кривая Парето скорости и полноты R@10 на OpenAI 1536d (RU)](cards/card_vecdb_02_pareto_qps_ru.png)
 
-На реальных эмбеддингах OpenAI 1536d (99 000 векторов базы и 1 000 поисковых запросов на 8 потоках CPU) квантователи без ортогонального поворота теряют точность на резких выбросах координат (FAISS IVF-SQ4 упирается в 77,3%, 8-битный USearch в 84,6%). На фоне $2^k$ FWHT HNSW с паддингом до 2048 (115 МБ) и официального Meta FAISS 1.16 RaBitQ 4-bit (93 МБ в IVF и 102 МБ в HNSW) индекс DOT Пэли II избавляется одновременно от нулевого дополнения и от умножения запроса на плотную матрицу $D \times D$, снижая медианную задержку одиночного IVF-запроса в 5,5 раза (0,28 мс против 1,50 мс) и сдвигая сжатую границу Парето вверх по скорости и компактности.
+*Обе ветки нашего движка идут выше обеих 4-битных веток Meta FAISS 1.16 RaBitQ в диапазоне полноты 90 – 97,5%: при 95,3 – 95,8% R@10 индекс DOT IVF выдаёт 22 829 зап/с (в 2,96 раза быстрее FAISS IVF-RaBitQ на 7 707 зап/с), а DOT HNSW выдаёт 29 793 зап/с (в 1,78 раза быстрее FAISS HNSW-RaBitQ на 16 698 зап/с).*
 
-| Движок (99K OpenAI 1536d) | Память, МБ ↓ | Полнота R@10, % ↑ | Поток (8 потоков), зап/с ↑ |
-| :--- | :---: | :---: | :---: |
-| FAISS IVF-SQ4 (4-бит без поворота) | 78,4 | 77,3 | 443 |
-| FAISS IVF-PQ (4-бит) | 80,0 | 93,9 | 469 |
-| FAISS IVF-RaBitQ (4-бит) | 93,0 | 95,3 | 6 177 |
-| **DOT IVF-Paley4 (4-бит)** | **78,4** | **95,3** | **8 261** |
-| $2^k$ FWHT HNSW-4bit (паддинг 2048) | 115,4 | 95,4 | 19 151 |
-| FAISS HNSW-RaBitQ (4-бит) | 101,7 | 95,5 | 18 650 |
-| **DOT HNSW-Paley4 (4-бит)** | **90,0** | **95,3** | **22 133** |
-| **DOT HNSW-Paley4 + E8 (5-бит)** | **109,2** | **97,1** | **11 303** |
-| **DOT HNSW-Paley4 + 16-бит дооценка** | **394,2** | **98,1** | **17 580** |
-| hnswlib (32-битный точный эталон) | 622,5 | 99,1 | 2 142 |
+| Движок (99K OpenAI 1536d, 8 потоков CPU) | Память, МБ ↓ | Полнота R@10, % ↑ | Поток, зап/с ↑ |
+| :--- | ---: | ---: | ---: |
+| FAISS IVF-SQ4 (4-бит без поворота) | 78,4 | 77,3 | 374 |
+| USearch HNSW (8-бит) | 286,3 | 84,6 | 9 572 |
+| FAISS IVF-RaBitQ (4-бит, nprobe 32) | 93,0 | 95,3 | 7 707 |
+| **DOT IVF-Paley4 (4-бит, nprobe 40)** | **78,4** | **95,8** | **22 829** |
+| FAISS HNSW-RaBitQ (4-бит, ef 160) | 101,7 | 95,5 | 16 698 |
+| $2^k$ FWHT HNSW (4-бит, паддинг 2048) | 115,5 | 95,1 | 27 417 |
+| **DOT HNSW-Paley4 (4-бит, ef 64)** | **90,1** | **95,3** | **29 793** |
+| **DOT HNSW-Paley4 + E8 (5-бит, ef 160)** | **109,3** | **97,3** | **12 063** |
+| **DOT HNSW-Paley4 + FP16 дооценка (ef 48)** | **394,2** | **98,1** | **21 041** |
+| hnswlib HNSW (32-бит эталон, ef 160) | 622,5 | 99,1 | 2 156 |
 
-## Масштаб 1 миллиона реальных векторов и MIPS за 0 байт
+## Масштаб 1 миллиона векторов и нуль-байтовый MIPS
 
 ![Скорость поиска на миллионе реальных векторов и в ненормированном MIPS на CPU (RU)](cards/card_vecdb_03_scale_1m_mips_ru.png)
 
-Все миллионные замеры выполнены на чистых публичных эмбеддингах без синтетических возмущений (0 синтетических векторов, 1 000 строго непересекающихся реальных запросов на каждый набор, 8 потоков CPU, 0% GPU, потоковая загрузка чанками по 25 000 и 50 000 строк):
+*На чистых миллионных наборах (0 синтетики, 0 МБ свопа) DOT IVF обходит FAISS IVF во всех 5 точках OpenAI-1536 (в 2,1 раза быстрее на 95,6% полноты), а DOT HNSW поднимает полноту на Cohere-768 с 85,6% до 94,2% за счёт полярного конуса. На Cohere-768 IVF при малых nprobe 16 и 32 полнота FAISS выше на 0,3 – 0,5 п.п. при скорости в 1,7 раза ниже; начиная с nprobe 64 наш индекс впереди по всем показателям.*
 
-| Реальный 1M бенчмарк (8 потоков CPU, 0% GPU) | Память, МБ ↓ | Полнота R@10, % ↑ | Поток (8 потоков), зап/с ↑ |
-| :--- | :---: | :---: | :---: |
-| **OpenAI-1536 (999K БД + 1K Q)** · DOT Flat-Paley4 | **771,2** | **97,2** | 130 |
-| OpenAI-1536 (1M) · FAISS IVF-RaBitQ (4-бит, C=1024) | 823,5 | 95,1 | 1 028 |
-| **OpenAI-1536 (1M)** · **DOT IVF-Paley4 (4-бит, C=1024)** | **781,5** | **95,4** | **1 185** |
-| OpenAI-1536 (1M) · FAISS HNSW-RaBitQ (4-бит, M=12) | 908,9 | 94,0 | 9 519 |
-| **OpenAI-1536 (1M)** · **DOT HNSW-Paley4 (4-бит, M=12)** | **895,5** | **95,2** (93,8 / 95,8) | **9 209** (12 927 / 6 607) |
-| **Cohere-768 (1M БД + 1K Q)** · DOT Flat-Paley4 | **388,0** | **96,5** | 234 |
-| Cohere-768 (1M) · FAISS HNSW-RaBitQ (4-бит, M=12) | 518,7 | 85,6 | 14 623 |
-| **Cohere-768 (1M)** · **DOT HNSW-Paley4 (4-бит, M=12)** | **494,3** | **93,9** (94,5) | **15 753** (11 873) |
-| **Cohere-768 (1M MIPS, 0 Б на норму)** · **DOT HNSW-Paley4** | **494,3** | **94,4** (95,0) | **17 114** (11 751) |
+| Миллионный реальный тест (8 потоков CPU, 0% GPU) | Память, МБ ↓ | Полнота R@10, % ↑ | Поток, зап/с ↑ |
+| :--- | ---: | ---: | ---: |
+| OpenAI-1536 · DOT Flat-Paley4 | 771,2 | **97,2** | 353 |
+| OpenAI-1536 · FAISS IVF-RaBitQ (nprobe 96) | 823,5 | 95,1 | 1 594 |
+| **OpenAI-1536 · DOT IVF-Paley4 (nprobe 96)** | **781,5** | **95,6** | **3 402** |
+| OpenAI-1536 · FAISS HNSW-RaBitQ (M 12, ef 240) | 908,9 | 94,0 | 7 605 |
+| **OpenAI-1536 · DOT HNSW-Paley4 (M 12, ef 96 / 240)** | **877,5** | **93,6 / 95,6** | **14 307 / 6 064** |
+| Cohere-768 · FAISS IVF-RaBitQ (nprobe 64) | 424,5 | 95,2 | 3 004 |
+| **Cohere-768 · DOT IVF-Paley4 (nprobe 64)** | **395,1** | **95,4** | **5 608** |
+| Cohere-768 · FAISS HNSW-RaBitQ (M 12, ef 240) | 518,7 | 85,6 | 12 080 |
+| **Cohere-768 · DOT HNSW-Paley4 (M 12, ef 160 / 240)** | **494,4** | **93,4 / 94,2** | **13 072 / 8 163** |
+| **Cohere-768 MIPS (0 Б) · DOT HNSW-Paley4 (ef 160)** | **494,4** | **94,4** | **15 128** |
 
-На реальном миллионном наборе OpenAI 1536d (999 000 векторов БД и 1 000 отложенных запросов из `Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M`, 6,14 ГБ в FP32) индекс DOT IVF-Paley4 превосходит FAISS IVF-RaBitQ одновременно по памяти, полноте и скорости (781,5 МБ против 823,5 МБ, 95,4% против 95,1%, 1 185 против 1 028 зап/с), а граф DOT HNSW-Paley4 выходит на 95,8% при потолке 94,0% у FAISS HNSW-RaBitQ (на сопоставимой полноте 93,9% наш движок работает на 12 927 зап/с и 0,44 мс в одном потоке против 9 519 зап/с и 1,05 мс). На реальном миллионе Cohere-768 (`cohere_medium_1m` из VectorDBBench, 1 000 000 БД и 1 000 запросов, естественные нормы 12,3 – 17,5) вычитание полярного конуса APL поднимает потолок DOT HNSW-Paley4 до 94,5% против 85,6% у FAISS HNSW-RaBitQ, а поиск MIPS на полном миллионе ненормированных векторов достигает 94,4% на скорости 17 114 зап/с (95,0% на 11 751 зап/с; IVF 94,1% на 2 608 зап/с) при расходе 0 лишних байт на вектор.
+*Протокол: Apple M1 Max CPU (8 потоков, ARM64 NEON SDOT, 0% GPU), `Qdrant/dbpedia-entities-openai3-*` и VectorDBBench `cohere_medium_1m`, точный потоковый эталон FP32; сертификаты в [`bench_leaderboard_head_to_head.json`](benchmarks/results/bench_leaderboard_head_to_head.json) и [`bench_svdb3_mmap_v230.json`](benchmarks/results/bench_svdb3_mmap_v230.json).*
 
-*Протокол: процессор Apple M1 Max (8 потоков, ARM64 NEON SDOT, 0% GPU), реальные публичные наборы `Qdrant/dbpedia-entities-openai3-*` (Hugging Face) и VectorDBBench `cohere_medium_1m` (Cohere Embed v2 Wikipedia), точный потоковый 32-битный эталон; сырые сертификаты в [`bench_leaderboard_head_to_head.json`](benchmarks/results/bench_leaderboard_head_to_head.json) и [`bench_pack25_all4.json`](benchmarks/results/bench_pack25_all4.json).*
-
-## Сборка, быстрый старт и интеграции с лидербордами
-
-Сборка автоматически компилирует побитово-совместимое SIMD-ядро под текущий процессор (`arm64_neon_sdot`, `x86_64_avx2_pshufb` или `portable_cpp17`) с жёсткими флагами `-Wall -Wextra -Wpedantic -Werror`.
+## Установка и быстрый старт
 
 ```bash
-make          # сборка нативной библиотеки ARM64 NEON или x86_64 AVX2
-make test     # автономные тесты ядра и адаптеров VIBE / VectorDBBench / ann-benchmarks / SISAP
-make bench    # быстрый CPU-бенчмарк по четырём размерностям
-
-# Полное сравнение на CPU против 2^k FWHT, FAISS RaBitQ, USearch и hnswlib:
-python3 benchmarks/bench_leaderboard_head_to_head.py
-
-# Запуск формата SISAP Indexing Challenge (HDF5 / NPZ -> 1-based knns):
-python3 integrations/sisap/run_sisap.py --dataset dataset.h5 --mode hnsw --output result.h5
+pip install .          # сборка нативного SIMD-модуля (ARM64 NEON / x86_64 AVX2 / переносимый C++17)
+# Или автономная сборка C++17 и прогон тестов:
+make && make test      # компиляция с -Werror и запуск C++17 и Python тестов
 ```
 
 ```python
-from spherical_index import SphericalHNSWIndex, SphericalIVFIndex, SphericalIndex
+from spherical_index import SphericalHNSWIndex, SphericalIVFIndex
 
-# 1. Граф HNSW прямо над сжатыми 4-бит кодами (0 32-битных векторов в RAM + остаток E8-240):
+# 1. Граф HNSW над 4-бит кодами (0 32-битных векторов в ОЗУ + опциональный остаток E8-240):
 hnsw = SphericalHNSWIndex(dim=1536, M=16, ef_construction=128, build_e8_residual=True)
 hnsw.add(vectors_fp32, n_threads=8)
 ids, scores = hnsw.search_batch(queries_fp32, top_k=10, ef_search=96, n_threads=8)
 hnsw.save("./my_hnsw_index")
+hnsw_mm = SphericalHNSWIndex.load("./my_hnsw_index", mmap=True)
 
-# 2. Кластерный индекс IVF-Paley4 (низкая одиночная задержка, 1-бит предфильтр):
+# 2. Кластерный индекс IVF-Paley4 с нуль-байтовым MIPS:
 ivf = SphericalIVFIndex(dim=1536, nlist=256, metric="mips")
 ivf.add(vectors_fp32, n_threads=8)
 ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 ```
 
+Для встраивания в C, C++, Rust или Go доступен стабильный 73-символьный C99-интерфейс в [`include/dot_sph/c_api.h`](include/dot_sph/c_api.h) и подключение через CMake `add_subdirectory`.
+
 ## Состав репозитория
 
-- `paley_core.py`: самообратные матрицы Пэли II ($\mathbb{F}_5, \mathbb{F}_9, \mathbb{F}_{25}$), двухблочное ортогональное разложение и кодовая книга корней $E_8$-240.
-- `include/dot_sph/` и `src/c_api.cpp`: модульные заголовочные файлы движка (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`) и стабильный интерфейс (`c_api.h`).
-- `spherical_index.py` и `benchmark_cli.py`: программный интерфейс для прямого, IVF и HNSW индексов и CLI-утилита.
-- `integrations/`: готовые адаптеры и контейнеры для VIBE, VectorDBBench, ann-benchmarks и SISAP Indexing Challenge.
-- `cards/`, `benchmarks/`, `docs/` и `tests/`: двуязычные канонические графики, JSON-сертификаты замеров, [Техническая записка](docs/TECHNICAL_NOTE_RU.md) и набор тестов.
+- `include/dot_sph/` и `src/c_api.cpp`: модульное C++17 ядро (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`, `thread_pool.hpp`) и стабильный C99-интерфейс (`c_api.h`).
+- `spherical_index.py`, `paley_core.py` и `benchmark_cli.py`: Python-оболочка, эталонные преобразования Пэли II и консольный запуск замеров.
+- `article/` и `docs/`: полные релизные статьи ([RU](article/ARTICLE_RU.md), [EN](article/ARTICLE_EN.md)) и математические спецификации ([RU](docs/TECHNICAL_NOTE_RU.md), [EN](docs/TECHNICAL_NOTE_EN.md)).
+- `integrations/`: готовые адаптеры и контейнеры для VIBE, VectorDBBench, ann-benchmarks и SISAP.
+- `cards/`, `benchmarks/` и `tests/`: канонические графики, JSON-сертификаты замеров, C++17 и Python тесты.
+
+## Цитирование
+
+```bibtex
+@software{zhuk2026dotsphericalvecdb,
+  author       = {Zhuk, Igor M.},
+  title        = {DOT Spherical VecDB: Training-Free Paley Type-II Orthogonal Spherical Vector Codec and Zero-Unpack SIMD Engine},
+  version      = {2.3.0},
+  year         = {2026},
+  doi          = {10.5281/zenodo.25182862},
+  url          = {https://github.com/Nondual-Observer/dot-spherical-vecdb}
+}
+```
 
 ## Поддержка исследования
 
@@ -121,4 +121,4 @@ ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 
 ## Лицензия и патентное уведомление
 
-Код, алгоритмы и документация распространяются по лицензии **DOT Spherical VecDB Non-Commercial Research License v1.0** ([`LICENSE`](LICENSE)) исключительно для некоммерческих исследований и личной оценки. **No patent license is granted for commercial use.** Приоритет защищён заявкой на изобретение РФ № 2026138011 (дата приоритета 06.12.2026, ФИПС).
+Код, алгоритмы, формат `SVDB3` и документация распространяются по лицензии **DOT Spherical VecDB Non-Commercial Research License v1.0** ([`LICENSE`](LICENSE)) исключительно для некоммерческих исследований и личной оценки. **No patent license is granted for commercial use.** Приоритет защищён заявкой на изобретение РФ № 2026138011 (дата приоритета 06.12.2026, ФИПС).

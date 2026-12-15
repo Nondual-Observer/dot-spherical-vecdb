@@ -18,36 +18,36 @@
         "pow2_padded_4bit": 48.53
       },
       "compression_vs_fp32": 7.96,
-      "build_vec_per_sec": 45300.4,
+      "build_vec_per_sec": 1471849.0,
       "recall_ours_neon": {
-        "R@1": 88.0,
-        "R@10": 91.45,
+        "R@1": 89.4,
+        "R@10": 91.38,
         "R@10_rerank100": 100.0,
-        "R@100": 92.69
+        "R@100": 92.75
       },
       "recall_pow2_padded": {
-        "R@1": 90.7,
-        "R@10": 92.55,
+        "R@1": 90.3,
+        "R@10": 92.31,
         "R@10_rerank100": 100.0,
-        "R@100": 93.71
+        "R@100": 93.67
       },
       "latency_ours_8t": {
-        "median_ms": 0.703,
-        "p95_ms": 0.78,
-        "qps": 1423.3
+        "median_ms": 0.445,
+        "p95_ms": 0.52,
+        "qps": 2246.8
       },
       "latency_pow2_padded_8t": {
-        "median_ms": 0.909,
-        "p95_ms": 1.099,
-        "qps": 1099.7
+        "median_ms": 0.546,
+        "p95_ms": 0.68,
+        "qps": 1831.1
       },
       "latency_fp32_8t": {
-        "median_ms": 2.782,
-        "p95_ms": 2.933,
-        "qps": 359.4
+        "median_ms": 14.776,
+        "p95_ms": 15.539,
+        "qps": 67.7
       },
-      "speedup_vs_pow2_padded": 1.29,
-      "speedup_vs_fp32": 3.96
+      "speedup_vs_pow2_padded": 1.23,
+      "speedup_vs_fp32": 33.2
     },
     {
       "name": "OpenAI-3-small 1536d",
@@ -66,36 +66,36 @@
         "pow2_padded_4bit": 96.87
       },
       "compression_vs_fp32": 7.98,
-      "build_vec_per_sec": 21543.8,
+      "build_vec_per_sec": 747153.1,
       "recall_ours_neon": {
-        "R@1": 94.3,
-        "R@10": 94.71,
+        "R@1": 93.4,
+        "R@10": 94.37,
         "R@10_rerank100": 100.0,
-        "R@100": 95.38
+        "R@100": 95.36
       },
       "recall_pow2_padded": {
-        "R@1": 94.7,
-        "R@10": 95.02,
+        "R@1": 96.2,
+        "R@10": 94.89,
         "R@10_rerank100": 100.0,
-        "R@100": 95.9
+        "R@100": 95.98
       },
       "latency_ours_8t": {
-        "median_ms": 1.04,
-        "p95_ms": 1.322,
-        "qps": 961.7
+        "median_ms": 0.753,
+        "p95_ms": 0.805,
+        "qps": 1328.7
       },
       "latency_pow2_padded_8t": {
-        "median_ms": 1.816,
-        "p95_ms": 2.225,
-        "qps": 550.6
+        "median_ms": 1.237,
+        "p95_ms": 1.38,
+        "qps": 808.3
       },
       "latency_fp32_8t": {
-        "median_ms": 5.503,
-        "p95_ms": 5.942,
-        "qps": 181.7
+        "median_ms": 29.626,
+        "p95_ms": 37.121,
+        "qps": 33.8
       },
-      "speedup_vs_pow2_padded": 1.75,
-      "speedup_vs_fp32": 5.29
+      "speedup_vs_pow2_padded": 1.64,
+      "speedup_vs_fp32": 39.34
     },
     {
       "name": "OpenAI-3-large MRL-2560",
@@ -114,36 +114,36 @@
         "pow2_padded_4bit": 76.25
       },
       "compression_vs_fp32": 7.99,
-      "build_vec_per_sec": 12204.9,
+      "build_vec_per_sec": 382422.6,
       "recall_ours_neon": {
-        "R@1": 97.3,
-        "R@10": 97.56,
+        "R@1": 97.6,
+        "R@10": 97.49,
         "R@10_rerank100": 100.0,
-        "R@100": 97.93
+        "R@100": 97.87
       },
       "recall_pow2_padded": {
-        "R@1": 98.2,
-        "R@10": 98.01,
+        "R@1": 98.0,
+        "R@10": 97.93,
         "R@10_rerank100": 100.0,
-        "R@100": 98.31
+        "R@100": 98.25
       },
       "latency_ours_8t": {
-        "median_ms": 0.946,
-        "p95_ms": 1.699,
-        "qps": 1057.5
+        "median_ms": 0.631,
+        "p95_ms": 0.767,
+        "qps": 1583.6
       },
       "latency_pow2_padded_8t": {
-        "median_ms": 3.147,
-        "p95_ms": 3.561,
-        "qps": 317.8
+        "median_ms": 0.993,
+        "p95_ms": 1.135,
+        "qps": 1007.0
       },
       "latency_fp32_8t": {
-        "median_ms": 4.069,
-        "p95_ms": 4.747,
-        "qps": 245.8
+        "median_ms": 21.901,
+        "p95_ms": 23.357,
+        "qps": 45.7
       },
-      "speedup_vs_pow2_padded": 3.33,
-      "speedup_vs_fp32": 4.3
+      "speedup_vs_pow2_padded": 1.57,
+      "speedup_vs_fp32": 34.71
     },
     {
       "name": "OpenAI-3-large 3072d",
@@ -162,113 +162,113 @@
         "pow2_padded_4bit": 76.25
       },
       "compression_vs_fp32": 7.99,
-      "build_vec_per_sec": 10027.1,
+      "build_vec_per_sec": 334595.3,
       "recall_ours_neon": {
-        "R@1": 96.7,
-        "R@10": 97.73,
+        "R@1": 96.5,
+        "R@10": 97.69,
         "R@10_rerank100": 100.0,
-        "R@100": 98.05
+        "R@100": 98.06
       },
       "recall_pow2_padded": {
         "R@1": 98.0,
-        "R@10": 98.01,
+        "R@10": 97.83,
         "R@10_rerank100": 100.0,
-        "R@100": 98.27
+        "R@100": 98.3
       },
       "latency_ours_8t": {
-        "median_ms": 1.01,
-        "p95_ms": 1.195,
-        "qps": 990.6
+        "median_ms": 0.776,
+        "p95_ms": 0.838,
+        "qps": 1288.0
       },
       "latency_pow2_padded_8t": {
-        "median_ms": 3.156,
-        "p95_ms": 3.504,
-        "qps": 316.8
+        "median_ms": 0.818,
+        "p95_ms": 0.952,
+        "qps": 1222.2
       },
       "latency_fp32_8t": {
-        "median_ms": 4.329,
-        "p95_ms": 4.519,
-        "qps": 231.0
+        "median_ms": 27.175,
+        "p95_ms": 29.844,
+        "qps": 36.8
       },
-      "speedup_vs_pow2_padded": 3.12,
-      "speedup_vs_fp32": 4.29
+      "speedup_vs_pow2_padded": 1.05,
+      "speedup_vs_fp32": 35.02
     }
   ],
   "exp2_cascade_1bit_to_4bit": {
     "n_99k": [
       {
         "M_shortlist": 500,
-        "R@1": 94.3,
-        "R@10": 93.92,
-        "R@10_rerank100": 98.74,
-        "R@100": 86.3,
+        "R@1": 93.4,
+        "R@10": 93.64,
+        "R@10_rerank100": 98.7,
+        "R@100": 84.74,
         "latency_8t": {
-          "median_ms": 0.799,
-          "p95_ms": 0.959,
-          "qps": 1251.5
+          "median_ms": 1.368,
+          "p95_ms": 1.463,
+          "qps": 730.8
         },
-        "qps_1000q_avg": 1085.7
+        "qps_1000q_avg": 710.9
       },
       {
         "M_shortlist": 1000,
-        "R@1": 94.4,
-        "R@10": 94.36,
-        "R@10_rerank100": 99.48,
-        "R@100": 91.88,
+        "R@1": 93.5,
+        "R@10": 94.12,
+        "R@10_rerank100": 99.52,
+        "R@100": 91.1,
         "latency_8t": {
-          "median_ms": 1.107,
-          "p95_ms": 1.326,
-          "qps": 903.2
+          "median_ms": 1.689,
+          "p95_ms": 1.735,
+          "qps": 591.9
         },
-        "qps_1000q_avg": 849.1
+        "qps_1000q_avg": 566.6
       },
       {
         "M_shortlist": 2000,
-        "R@1": 94.3,
-        "R@10": 94.62,
-        "R@10_rerank100": 99.85,
-        "R@100": 94.22,
+        "R@1": 93.4,
+        "R@10": 94.31,
+        "R@10_rerank100": 99.93,
+        "R@100": 93.93,
         "latency_8t": {
-          "median_ms": 1.703,
-          "p95_ms": 2.055,
-          "qps": 587.1
+          "median_ms": 2.462,
+          "p95_ms": 5.696,
+          "qps": 406.2
         },
-        "qps_1000q_avg": 551.8
+        "qps_1000q_avg": 416.9
       }
     ],
     "n_1m": [
       {
         "M_shortlist": 500,
         "latency_8t": {
-          "median_ms": 3.008,
-          "p95_ms": 4.166,
-          "qps": 332.5
+          "median_ms": 10.436,
+          "p95_ms": 10.523,
+          "qps": 95.8
         },
-        "speedup_vs_full_4bit": 2.51
+        "speedup_vs_full_4bit": 0.68
       },
       {
         "M_shortlist": 1000,
         "latency_8t": {
-          "median_ms": 3.177,
-          "p95_ms": 3.86,
-          "qps": 314.8
+          "median_ms": 10.976,
+          "p95_ms": 11.365,
+          "qps": 91.1
         },
-        "speedup_vs_full_4bit": 2.38
+        "speedup_vs_full_4bit": 0.64
       },
       {
         "M_shortlist": 2000,
         "latency_8t": {
-          "median_ms": 4.017,
-          "p95_ms": 4.474,
-          "qps": 248.9
+          "median_ms": 12.019,
+          "p95_ms": 12.125,
+          "qps": 83.2
         },
-        "speedup_vs_full_4bit": 1.88
+        "speedup_vs_full_4bit": 0.59
       }
     ],
     "n_1m_full_sph4_8t": {
-      "median_ms": 7.557,
-      "p95_ms": 8.483,
-      "qps": 132.3
+      "median_ms": 7.053,
+      "p95_ms": 7.625,
+      "qps": 141.8
     },
     "n_1m_ram_mib": {
       "fp32": 5859.4,
@@ -278,23 +278,23 @@
   },
   "exp3_streaming_incremental": {
     "batch1_n": 50000,
-    "batch1_sec": 2.289,
-    "batch1_vec_per_sec": 21845.4,
+    "batch1_sec": 0.071,
+    "batch1_vec_per_sec": 704765.5,
     "batch2_n": 49000,
-    "batch2_sec": 2.252,
-    "batch2_vec_per_sec": 21756.1,
+    "batch2_sec": 0.072,
+    "batch2_vec_per_sec": 685310.7,
     "bitwise_identical_codes_and_fp16_scales": true,
     "oneshot_recall": {
-      "R@1": 94.3,
-      "R@10": 94.71,
+      "R@1": 93.4,
+      "R@10": 94.37,
       "R@10_rerank100": 100.0,
-      "R@100": 95.38
+      "R@100": 95.36
     },
     "streaming_recall": {
-      "R@1": 94.3,
-      "R@10": 94.71,
+      "R@1": 93.4,
+      "R@10": 94.37,
       "R@10_rerank100": 100.0,
-      "R@100": 95.38
+      "R@100": 95.36
     },
     "recall_at_10_drift_pct": 0.0
   },
@@ -311,15 +311,15 @@
     "physical_ram_mib": 72.7,
     "extra_bytes_for_mips_norm": 0,
     "recall_mips_neon": {
-      "R@1": 93.4,
-      "R@10": 94.87,
+      "R@1": 93.8,
+      "R@10": 95.22,
       "R@10_rerank100": 100.0,
-      "R@100": 95.8
+      "R@100": 95.85
     },
     "latency_mips_8t": {
-      "median_ms": 1.2,
-      "p95_ms": 1.383,
-      "qps": 833.3
+      "median_ms": 0.962,
+      "p95_ms": 1.068,
+      "qps": 1040.0
     }
   }
 }
