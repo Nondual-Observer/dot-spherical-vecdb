@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 import numpy as np
 
-from paley_core import decompose_paley2, paley2_transform
+from paley_core import paley2_transform
 from spherical_index import SphericalIndex, _load_neon_lib
 
 
@@ -62,21 +62,31 @@ def run_single(db: np.ndarray, queries: np.ndarray, top_k: int, threads: int, me
     n_q = queries.shape[0]
     if n_db == 0 or n_q == 0:
         raise ValueError("Database and queries must be non-empty")
+    if top_k <= 0:
+        raise ValueError(f"top_k must be > 0, got {top_k}")
     k_eff = min(int(top_k), n_db)
-    blocks = decompose_paley2(dim)
-    paley_desc = " + ".join(f"H_{m} x H_{p}" for m, p in blocks)
-    pow2_dim = 1 << (dim - 1).bit_length()
-    pad_pct = 100.0 * (pow2_dim - dim) / dim
 
-    sample_n = min(n_db, 2000)
-    kurt_raw = compute_kurtosis(db[:sample_n])
-    kurt_rot = compute_kurtosis(paley2_transform(db[:sample_n]))
-
-    # Build index
+    # Build index first so arbitrary dims (auto_align_32 & >8192 pow2 fallback) use exact C++ eff_dim
     t0 = time.perf_counter()
     idx = SphericalIndex(dim=dim, metric=metric, build_1bit=(cascade_m > 0))
-    idx.add(db)
+    idx.add(db, n_threads=threads)
     t_build = time.perf_counter() - t0
+
+    eff_dim = idx.eff_dim
+    paley_desc = " + ".join(f"H_{m} x H_{p}" for m, p in idx.blocks)
+    pow2_dim = 1 << (dim - 1).bit_length()
+    pad_ours_pct = 100.0 * (eff_dim - dim) / dim
+    pad_fwht_pct = 100.0 * (pow2_dim - dim) / dim
+
+    sample_n = min(n_db, 2000)
+    sample = db[:sample_n]
+    kurt_raw = compute_kurtosis(sample)
+    if eff_dim > dim:
+        sample_pad = np.zeros((sample_n, eff_dim), dtype=np.float32)
+        sample_pad[:, :dim] = sample
+        kurt_rot = compute_kurtosis(paley2_transform(sample_pad))
+    else:
+        kurt_rot = compute_kurtosis(paley2_transform(sample))
 
     # Exact FP32 ground truth (normalize copies for cosine so unnormalized custom .npy files are scored accurately)
     if metric == "cosine":
@@ -119,12 +129,12 @@ def run_single(db: np.ndarray, queries: np.ndarray, top_k: int, threads: int, me
 
     r1 = recall_at_k(preds, gt_idx, 1)
     r10 = recall_at_k(preds, gt_idx, min(10, k_eff))
-    med_fp32 = float(np.median(lat_fp32))
-    med_sph4 = float(np.median(lat_sph4))
+    med_fp32 = max(float(np.median(lat_fp32)), 1e-9)
+    med_sph4 = max(float(np.median(lat_sph4)), 1e-9)
     fp32_mb = (n_db * dim * 4) / 1e6
-    sph4_mb = (n_db * (dim // 2 + 2)) / 1e6
+    sph4_mb = max(idx.ram_bytes / 1e6, 1e-9)
 
-    print(f"\n--- dim={dim} (Paley-II {paley_desc}, pad=0% vs FWHT +{pad_pct:.1f}%) | N={n_db:,} | Q={n_q} | metric={metric} ---")
+    print(f"\n--- dim={dim} -> eff_dim={eff_dim} (Paley-II {paley_desc}, pad=+{pad_ours_pct:.1f}% vs FWHT +{pad_fwht_pct:.1f}%) | N={n_db:,} | Q={n_q} | metric={metric} ---")
     print(f"  Kurtosis : raw={kurt_raw:.2f} -> Paley-II={kurt_rot:.2f} (ideal sphere=3.00)")
     print(f"  RAM      : FP32={fp32_mb:.2f} MB -> Sph-4bit={sph4_mb:.2f} MB ({fp32_mb/sph4_mb:.2f}x compression)")
     print(f"  Build    : {t_build:.3f}s ({n_db/max(t_build,1e-6):,.0f} vec/s, zero training)")
@@ -140,7 +150,7 @@ def run_single(db: np.ndarray, queries: np.ndarray, top_k: int, threads: int, me
             lat_c.append((time.perf_counter() - t1) * 1000.0)
             preds_c[i] = ids
         rc10 = recall_at_k(preds_c, gt_idx, min(10, k_eff))
-        med_c = float(np.median(lat_c))
+        med_c = max(float(np.median(lat_c)), 1e-9)
         print(f"  Cascade  : 1b->4b (M={cascade_m}): R@{min(10, k_eff)}={rc10:.2f}% | {med_c:.3f} ms ({1000.0/med_c:.0f} QPS)")
 
 
@@ -156,16 +166,23 @@ def main() -> None:
     ap.add_argument("--input", type=Path, default=None, help="Optional .npy file [N, D] of real DB vectors")
     ap.add_argument("--queries-file", type=Path, default=None, help="Optional .npy file [Q, D] of real queries")
     args = ap.parse_args()
+    if args.n <= 0 or args.queries <= 0 or args.top_k <= 0 or args.threads <= 0:
+        raise ValueError("--n, --queries, --top-k, and --threads must all be > 0")
 
     print(f"DOT Spherical VecDB | Active C++ SIMD Backend: {backend_name()} | Threads: {args.threads}")
 
     if args.input is not None:
         db = np.ascontiguousarray(np.load(args.input).astype(np.float32))
+        if db.ndim != 2 or db.shape[0] == 0 or db.shape[1] == 0:
+            raise ValueError(f"--input must be a non-empty 2D float array, got {db.shape}")
         if args.queries_file is not None:
             q = np.ascontiguousarray(np.load(args.queries_file).astype(np.float32))
         else:
-            q = db[: min(args.queries, len(db))].copy()
-            db = db[min(args.queries, len(db)):]
+            if len(db) < 2:
+                raise ValueError("--input needs at least 2 vectors when --queries-file is omitted")
+            n_holdout = min(args.queries, max(1, len(db) // 5))
+            q = db[:n_holdout].copy()
+            db = db[n_holdout:]
         run_single(db, q, args.top_k, args.threads, args.metric, args.cascade_m)
         return
 

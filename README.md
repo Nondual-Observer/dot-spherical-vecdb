@@ -104,7 +104,7 @@ ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 ## Repository Structure
 
 - `paley_core.py`: self-inverse Paley Type-II matrices ($\mathbb{F}_5, \mathbb{F}_9, \mathbb{F}_{25}$), two-block orthogonal seam decomposition, and $E_8$-240 root codebook.
-- `sph_vecdb_neon.cpp` & `sph_index_ext.hpp`: zero-dependency C++17 SIMD kernels, persistent thread pool, `SphIvfIndex`, and `SphHnswIndex`.
+- `include/dot_sph/` & `src/c_api.cpp`: modular C++17 headers (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`) and stable C99 ABI (`c_api.h`).
 - `spherical_index.py` & `benchmark_cli.py`: Python API for flat, IVF, and HNSW indices plus CLI runner.
 - `integrations/`: drop-in adapters and container recipes for VIBE, VectorDBBench, ann-benchmarks, and the SISAP Indexing Challenge.
 - `cards/`, `benchmarks/`, `docs/`, & `tests/`: bilingual canonical charts, reproducible JSON certificates, [Technical Note](docs/TECHNICAL_NOTE_EN.md), and unit tests.

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, Unpack
-
-import click
+from typing import Annotated, Any
 
 try:
+    from typing import Unpack
+except ImportError:
+    try:
+        from typing_extensions import Unpack  # type: ignore
+    except ImportError:
+        Unpack = Any  # type: ignore
+
+try:
+    import click
     from ....cli.cli import (  # type: ignore
         CommonTypedDict,
         cli,
@@ -12,7 +19,7 @@ try:
         run,
     )
     from .. import DB  # type: ignore
-    from .config import DotSphericalConfig, DotSphericalIndexConfig
+    from .config import DotSphericalConfig, DotSphericalIndexConfig, _default_vdbb_dir
 
     _HAS_UPSTREAM_CLI = True
 except ImportError:
@@ -26,7 +33,7 @@ if _HAS_UPSTREAM_CLI:
             click.option(
                 "--db-path",
                 type=str,
-                default="/tmp/dot_spherical_vdbb_store",
+                default=_default_vdbb_dir(),
                 show_default=True,
                 help="Directory for persisted .svdbhnsw/.svdbivf index files",
             ),

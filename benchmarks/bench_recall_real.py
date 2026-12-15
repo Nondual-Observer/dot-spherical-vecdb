@@ -26,7 +26,6 @@ if str(_REPO_ROOT) not in _sys.path:
 
 import numpy as np
 import pyarrow.parquet as pq
-import torch
 from huggingface_hub import HfApi, hf_hub_download
 
 from paley_core import (
@@ -83,7 +82,7 @@ def load_qdrant_openai_1536(max_rows: int = 100_000) -> np.ndarray:
     return X
 
 
-def topk_indices_torch(Q: np.ndarray, X: np.ndarray, k: int = 100, batch_q: int = 250) -> np.ndarray:
+def topk_indices_cpu(Q: np.ndarray, X: np.ndarray, k: int = 100, batch_q: int = 250) -> np.ndarray:
     """Fast exact top-k using pure CPU BLAS (0% Metal/MPS GPU)."""
     k_eff = min(k, len(X))
     Xf = np.ascontiguousarray(X, dtype=np.float32)
@@ -140,7 +139,7 @@ def main() -> None:
     print(f"[ISOTROPY] After Paley-II:  kurtosis={kurt_rot:.2f} (Gaussian=3.00), mean max|z|={max_rot:.2f}", flush=True)
 
     t0 = time.perf_counter()
-    gt_idx = topk_indices_torch(Q, DB, k=100)
+    gt_idx = topk_indices_cpu(Q, DB, k=100)
     print(f"[GT] Exact FP32 top-100 computed in {time.perf_counter()-t0:.2f}s\n", flush=True)
 
     results = []
@@ -172,7 +171,7 @@ def main() -> None:
     q8 = np.clip(np.round(DB / np.maximum(sc8, 1e-12)), -127, 127).astype(np.int8)
     t_enc = time.perf_counter() - t0
     DB_sq8 = q8.astype(np.float32) * sc8.astype(np.float16).astype(np.float32)
-    record("SQ8 (Scalar INT8, no rotation)", D * 1.0 + 2.0, t_enc, topk_indices_torch(Q, DB_sq8, 100))
+    record("SQ8 (Scalar INT8, no rotation)", D * 1.0 + 2.0, t_enc, topk_indices_cpu(Q, DB_sq8, 100))
     del DB_sq8, q8
 
     # 2. Baseline: Naive Scalar INT4 (no rotation)
@@ -181,14 +180,14 @@ def main() -> None:
     q4 = np.clip(np.round(DB / np.maximum(sc4, 1e-12)), -7, 7).astype(np.int8)
     t_enc = time.perf_counter() - t0
     DB_sq4 = q4.astype(np.float32) * sc4.astype(np.float16).astype(np.float32)
-    record("SQ4 Naive (INT4, no rotation)", D * 0.5 + 2.0, t_enc, topk_indices_torch(Q, DB_sq4, 100))
+    record("SQ4 Naive (INT4, no rotation)", D * 0.5 + 2.0, t_enc, topk_indices_cpu(Q, DB_sq4, 100))
     del DB_sq4, q4
 
     # 3. Baseline: Naive Binary (1-bit sign, no rotation, Qdrant BQ)
     t0 = time.perf_counter()
     DB_bq = np.where(DB >= 0.0, 1.0, -1.0).astype(np.float32)
     t_enc = time.perf_counter() - t0
-    record("Binary Naive (1-bit, no rotation)", D / 8.0, t_enc, topk_indices_torch(Q, DB_bq, 100))
+    record("Binary Naive (1-bit, no rotation)", D / 8.0, t_enc, topk_indices_cpu(Q, DB_bq, 100))
     del DB_bq
 
     # 4. Baseline: Standard Power-of-2 FWHT (padded 1536 -> 2048, +33.3% RAM!) + 4-bit Lloyd
@@ -208,7 +207,7 @@ def main() -> None:
     Q_pad[:, :D] = Q
     Yq_pad = Q_pad @ H2048
     DB_pad_rec = C_pad * a_pad.astype(np.float32)[:, None]
-    record("Std FWHT 2^k (pad 1536->2048) 4-bit", D_pad * 0.5 + 2.0, t_enc, topk_indices_torch(Yq_pad, DB_pad_rec, 100))
+    record("Std FWHT 2^k (pad 1536->2048) 4-bit", D_pad * 0.5 + 2.0, t_enc, topk_indices_cpu(Yq_pad, DB_pad_rec, 100))
     del DB_pad, Y_pad, Z_pad, c_pad, C_pad, DB_pad_rec
 
     # Pre-rotate queries once with Paley-II (takes < 1 ms!)
@@ -224,7 +223,7 @@ def main() -> None:
         "OURS Paley-II Sph-4bit (S63 sg=64)",
         D * 0.5 + (D // 64) * 2.0,
         t_enc,
-        topk_indices_torch(Yq_sf, C_s63.reshape(N, D), 100),
+        topk_indices_cpu(Yq_sf, C_s63.reshape(N, D), 100),
     )
     del enc_s63, C_s63
 
@@ -237,7 +236,7 @@ def main() -> None:
         "OURS Paley-II Sph-4bit (1-scale, 8x)",
         D * 0.5 + 2.0,
         t_enc,
-        topk_indices_torch(Yq_sf, DB_4, 100),
+        topk_indices_cpu(Yq_sf, DB_4, 100),
     )
 
     # 6b. Check PURE self-inverse Paley-II (no sign flip) at 4-bit
@@ -249,7 +248,7 @@ def main() -> None:
         "OURS Paley-II PURE (no flip) 4-bit",
         D * 0.5 + 2.0,
         t_enc,
-        topk_indices_torch(Yq_pure, DB_4p, 100),
+        topk_indices_cpu(Yq_pure, DB_4p, 100),
     )
     del enc_4p, DB_4p
 
@@ -262,7 +261,7 @@ def main() -> None:
         "OURS Paley-II Sph-3bit (1-scale, 10.6x)",
         D * (3.0 / 8.0) + 2.0,
         t_enc,
-        topk_indices_torch(Yq_sf, DB_3, 100),
+        topk_indices_cpu(Yq_sf, DB_3, 100),
     )
     del enc_3, DB_3
 
@@ -275,7 +274,7 @@ def main() -> None:
         "OURS Paley-II Sph-2bit (1-scale, 15.9x)",
         D * 0.25 + 2.0,
         t_enc,
-        topk_indices_torch(Yq_sf, DB_2, 100),
+        topk_indices_cpu(Yq_sf, DB_2, 100),
     )
     del enc_2, DB_2
 
@@ -289,7 +288,7 @@ def main() -> None:
         "OURS Paley-II Sph-1bit (RaBitQ, 31.7x)",
         D / 8.0 + 2.0,
         t_enc,
-        topk_indices_torch(Yq_sf, DB_1, 100),
+        topk_indices_cpu(Yq_sf, DB_1, 100),
     )
     del enc_1, bits_unp, DB_1, enc_4, DB_4
 

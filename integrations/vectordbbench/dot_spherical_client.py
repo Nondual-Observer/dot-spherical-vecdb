@@ -37,18 +37,24 @@ try:
     from vectordb_bench.backend.payload import PayloadProfile  # type: ignore
 except ImportError:
     from abc import ABC
-    from enum import StrEnum
+    from enum import Enum
 
-    class FilterOp(StrEnum):
+    class _CompatStrEnum(str, Enum):
+        """Python 3.9/3.10-compatible StrEnum fallback."""
+
+        def __str__(self) -> str:
+            return str(self.value)
+
+    class FilterOp(_CompatStrEnum):
         NonFilter = "NonFilter"
 
-    class PayloadProfile(StrEnum):
+    class PayloadProfile(_CompatStrEnum):
         IDS_ONLY = "ids_only"
 
     class DBCaseConfig:
         pass
 
-    class IndexType(StrEnum):
+    class IndexType(_CompatStrEnum):
         HNSW = "HNSW"
 
     class VectorDB(ABC):
@@ -67,6 +73,7 @@ from .config import (
     DotSphericalConfig,
     DotSphericalE8Config,
     DotSphericalIndexConfig,
+    _default_vdbb_dir,
     _dot_spherical_case_config,
 )
 
@@ -90,7 +97,7 @@ class DotSphericalVecDB(VectorDB):
 
     name: str = "DotSphericalVecDB"
     supports_batch_search: bool = True
-    thread_safe: bool = False
+    thread_safe: bool = True
     supported_filter_types: list[Any] = [FilterOp.NonFilter]
 
     @classmethod
@@ -126,7 +133,7 @@ class DotSphericalVecDB(VectorDB):
         self.db_config = cfg
         self.case_config = db_case_config
 
-        base_dir = Path(str(cfg.get("db_path") or kwargs.get("db_path") or "/tmp/dot_spherical_vdbb_store"))
+        base_dir = Path(str(cfg.get("db_path") or kwargs.get("db_path") or _default_vdbb_dir()))
         self.db_path = (base_dir / self.collection_name) if self.collection_name else base_dir
 
         idx_p = db_case_config.index_param() if db_case_config is not None else {}
@@ -151,10 +158,11 @@ class DotSphericalVecDB(VectorDB):
         cfg_threads = int(cfg.get("num_threads") or kwargs.get("n_threads") or 0)
         self.n_threads = cfg_threads if cfg_threads > 0 else min(8, os.cpu_count() or 4)
 
+        self.use_mmap: bool = bool(cfg.get("mmap", kwargs.get("mmap", False)))
         self._index: Any = None
         self._prep_buf: Any = None
-        self._id_map: Optional[np.ndarray] = None
-        self._pending_ids: list[int] = []
+        self._id_chunks: list[np.ndarray] = []
+        self._id_map_cache: Optional[np.ndarray] = None
         self._dirty: bool = False
 
         if drop_old and self.db_path.exists():
@@ -162,9 +170,23 @@ class DotSphericalVecDB(VectorDB):
                 if f.is_file():
                     f.unlink()
 
+    @property
+    def _id_map(self) -> Optional[np.ndarray]:
+        if self._id_map_cache is not None:
+            return self._id_map_cache
+        if not self._id_chunks:
+            return None
+        self._id_map_cache = (
+            self._id_chunks[0] if len(self._id_chunks) == 1 else np.concatenate(self._id_chunks)
+        )
+        return self._id_map_cache
+
     def copy_for_thread(self) -> "DotSphericalVecDB":
-        """Create an isolated worker copy that reloads the persisted index on `init()`."""
+        """Create an isolated worker copy that opens the persisted index via zero-copy `mmap=True` on `init()`."""
+        if self._dirty and self._index is not None and self._index.ntotal > 0 and not self._index.is_readonly:
+            self.optimize()
         cloned = copy.copy(self)
+        cloned.use_mmap = True
         cloned._index = None
         cloned._prep_buf = None
         cloned._dirty = False
@@ -180,23 +202,27 @@ class DotSphericalVecDB(VectorDB):
         if manifest.exists():
             meta = json.loads(manifest.read_text(encoding="utf-8"))
             if "HNSW" in meta.get("format", ""):
-                self._index = SphericalHNSWIndex.load(self.db_path)
+                self._index = SphericalHNSWIndex.load(self.db_path, mmap=self.use_mmap)
                 self.mode = "hnsw"
             else:
-                self._index = SphericalIVFIndex.load(self.db_path)
+                self._index = SphericalIVFIndex.load(self.db_path, mmap=self.use_mmap)
                 self.mode = "ivf"
-            self._eff_dim = self._index.dim
+            self._eff_dim = getattr(self._index, "eff_dim", self._index.dim)
             self.metric = self._index.metric
             self.e8_residual = self._index.build_e8_residual
             self.fp16_rerank = self._index.build_fp16_rerank
             id_file = self.db_path / "ext_ids.npy"
-            if id_file.exists():
-                self._id_map = np.load(id_file, allow_pickle=False)
-                self._pending_ids = self._id_map.tolist()
+            if not getattr(self._index, "_has_custom_ids", False) and id_file.exists():
+                loaded_ids = np.load(id_file, allow_pickle=False)
+                self._id_chunks = [loaded_ids]
+                self._id_map_cache = loaded_ids
+            else:
+                self._id_chunks = []
+                self._id_map_cache = None
         else:
             if self.mode == "hnsw":
                 self._index = SphericalHNSWIndex(
-                    dim=self._eff_dim,
+                    dim=self.dim,
                     M=self.M,
                     ef_construction=self.ef_construction,
                     metric=self.metric,
@@ -206,40 +232,30 @@ class DotSphericalVecDB(VectorDB):
                 )
             elif self.mode == "ivf":
                 self._index = SphericalIVFIndex(
-                    dim=self._eff_dim,
+                    dim=self.dim,
                     nlist=self.nlist,
                     metric=self.metric,
                     use_apl=self.use_apl,
                     build_1bit=self.build_1bit,
                     build_e8_residual=self.e8_residual,
                     build_fp16_rerank=self.fp16_rerank,
+                    auto_train_threshold=32768,
                 )
             else:
                 msg = f"Unsupported mode={self.mode!r}; expected 'hnsw' or 'ivf'"
                 raise ValueError(msg)
-            self._pending_ids = []
-            self._id_map = None
+            self._eff_dim = getattr(self._index, "eff_dim", self._index.dim)
+            self._id_chunks = []
+            self._id_map_cache = None
         self._prep_buf = None
         self._dirty = False
         try:
             yield self
         finally:
-            if self._dirty and self._index is not None and self._index.ntotal > 0:
+            if self._dirty and self._index is not None and self._index.ntotal > 0 and not self._index.is_readonly:
                 self.optimize()
             self._prep_buf = None
             self._index = None
-
-    def _pad_if_needed(self, arr: np.ndarray) -> np.ndarray:
-        a = np.ascontiguousarray(arr, dtype=np.float32)
-        if self._eff_dim == self.dim:
-            return a
-        if a.ndim == 1:
-            out = np.zeros(self._eff_dim, dtype=np.float32)
-            out[: self.dim] = a
-            return out
-        out = np.zeros((a.shape[0], self._eff_dim), dtype=np.float32)
-        out[:, : self.dim] = a
-        return out
 
     def insert_embeddings(
         self,
@@ -266,14 +282,16 @@ class DotSphericalVecDB(VectorDB):
                 msg = f"metadata length {len(metadata)} != embeddings count {n}"
                 raise ValueError(msg)
             base = self._index.ntotal
-            arr_p = self._pad_if_needed(arr)
-            # Atomic commit: mutate external ID map ONLY after C++ index add() succeeds!
-            self._index.add(arr_p, n_threads=self.n_threads)
-            if metadata is not None:
-                self._pending_ids.extend(int(x) for x in metadata)
-            else:
-                self._pending_ids.extend(range(base, base + n))
-            self._id_map = np.asarray(self._pending_ids, dtype=np.int64)
+            arr_c = np.ascontiguousarray(arr, dtype=np.float32)
+            id_arr = (
+                np.ascontiguousarray(np.asarray(metadata, dtype=np.int64))
+                if metadata is not None
+                else np.arange(base, base + n, dtype=np.int64)
+            )
+            # Atomic commit in C++: stores native 64-bit external IDs directly inside SVDB3 container!
+            self._index.add(arr_c, n_threads=self.n_threads, ids=id_arr)
+            self._id_chunks.append(id_arr)
+            self._id_map_cache = None
             self._prep_buf = None
             self._dirty = True
             return n, None
@@ -281,11 +299,8 @@ class DotSphericalVecDB(VectorDB):
             return 0, exc
 
     def optimize(self, data_size: Optional[int] = None) -> None:
-        if self._index is not None and self._index.ntotal > 0:
+        if self._index is not None and self._index.ntotal > 0 and not self._index.is_readonly:
             self._index.save(self.db_path)
-            if self._pending_ids:
-                self._id_map = np.asarray(self._pending_ids, dtype=np.int64)
-                np.save(self.db_path / "ext_ids.npy", self._id_map)
             self._dirty = False
 
     def _effective_rerank_k(self, k: int) -> int:
@@ -294,8 +309,9 @@ class DotSphericalVecDB(VectorDB):
         return int(self.rerank_k)
 
     def _map_ids(self, valid: np.ndarray) -> list[int]:
-        if self._id_map is not None:
-            return [int(self._id_map[i]) for i in valid]
+        if not getattr(self._index, "_has_custom_ids", False) and self._id_map is not None:
+            m = self._id_map
+            return [int(m[i]) for i in valid]
         return [int(i) for i in valid]
 
     def search_embedding(
@@ -334,8 +350,9 @@ class DotSphericalVecDB(VectorDB):
                 rerank_k=rr,
                 n_threads=1,
             )
-        ids = self._prep_buf.out_idx[:nres]
-        return self._map_ids(ids[ids >= 0])
+        ids = self._prep_buf.ids_view(nres)
+        sc = self._prep_buf.out_sc[:nres]
+        return self._map_ids(ids[np.isfinite(sc)])
 
     def search_embeddings(
         self,
@@ -355,26 +372,27 @@ class DotSphericalVecDB(VectorDB):
             msg = f"Expected queries of shape (B, {self.dim}), got {Q.shape}"
             raise ValueError(msg)
         kk = max(1, int(k))
-        Qp = self._pad_if_needed(Q)
+        Qc = np.ascontiguousarray(Q, dtype=np.float32)
         rr = self._effective_rerank_k(kk)
-        if self.mode == "hnsw":
-            ids_mat, _ = self._index.search_batch(
-                Qp,
+        ids_mat, sc_mat = (
+            self._index.search_batch(
+                Qc,
                 top_k=kk,
                 ef_search=max(self.ef_search, kk),
                 rerank_k=rr,
                 n_threads=self.n_threads,
             )
-        else:
-            ids_mat, _ = self._index.search_batch(
-                Qp,
+            if self.mode == "hnsw"
+            else self._index.search_batch(
+                Qc,
                 top_k=kk,
                 nprobe=self.nprobe,
                 prefilter_1bit_m=self.prefilter_1bit_m,
                 rerank_k=rr,
                 n_threads=self.n_threads,
             )
-        return [self._map_ids(row[row >= 0]) for row in ids_mat]
+        )
+        return [self._map_ids(ids_mat[i][np.isfinite(sc_mat[i])]) for i in range(len(ids_mat))]
 
 
 class DotSphericalVectorDBClient(DotSphericalVecDB):

@@ -1,0 +1,1529 @@
+// tests/test_cpp_core.cpp
+// =============================================================================
+// Direct C++17 Unit, Hostile Fuzzing & Sanitizer Suite (ASan + UBSan + TSan)
+// for DOT Spherical VecDB (`SVDB3` Modular Engine).
+//
+// License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
+// No patent license is granted for commercial use.
+// =============================================================================
+
+#include "dot_sph/c_api.h"
+#include "dot_sph/core.hpp"
+#include "dot_sph/thread_pool.hpp"
+#include "dot_sph/paley.hpp"
+#include "dot_sph/simd_kernels.hpp"
+#include "dot_sph/codec.hpp"
+#include "dot_sph/io_mmap.hpp"
+
+#if defined(SPH_TEST_STAGE2)
+  #include "dot_sph/flat_index.hpp"
+  #include "dot_sph/ivf_index.hpp"
+  #include "dot_sph/hnsw_index.hpp"
+#endif
+
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace dot_sph;
+
+#define CHECK_TRUE(cond, msg)                                                     \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg);  \
+            std::exit(1);                                                         \
+        }                                                                         \
+    } while (0)
+
+static float rand_normal_approx(uint64_t& st) {
+    // Box-Muller free Irwin-Hall 12-uniform sum ~ N(0, 1)
+    double s = -6.0;
+    for (int k = 0; k < 12; ++k) {
+        st = splitmix64(st);
+        s += static_cast<double>(st >> 11) * (1.0 / 9007199254740992.0);
+    }
+    return static_cast<float>(s);
+}
+
+static void test_paley_256_and_non_mult32() {
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    // 1. All 256/256 multiples of 32 in [32, 8192] must decompose into <= 2 blocks with ZERO padding!
+    for (int32_t dim = 32; dim <= 8192; dim += 32) {
+        std::vector<PaleyBlock> blks;
+        bool ok = decompose_paley2_blocks(dim, blks);
+        CHECK_TRUE(ok && !blks.empty() && blks.size() <= 2, "256/256 zero-padding Paley decomposition failed");
+        int32_t sum = 0;
+        for (const auto& b : blks) sum += b.len();
+        CHECK_TRUE(sum == dim, "Paley block lengths must sum to dim");
+    }
+
+    // 2. Orthogonality & exact inverse across key single-block, GF(9), GF(25), 2-block seam, and non-mult32 dims
+    const int32_t test_dims[] = {17, 32, 100, 200, 300, 384, 768, 784, 1280, 1408, 1536, 1664, 3072};
+    for (int32_t rdim : test_dims) {
+        for (SignMode mode : {SignMode::kNone, SignMode::kSplitMix64}) {
+            PaleyPlan plan;
+            CHECK_TRUE(plan.init(rdim, 20261204u, mode), "PaleyPlan::init failed");
+            if (rdim % 32 == 0) {
+                CHECK_TRUE(plan.eff_dim == rdim, "mult32 must have 0 padding");
+            } else {
+                CHECK_TRUE(plan.eff_dim == align_dim32(rdim), "non-mult32 must align to next mult of 32");
+            }
+
+            std::vector<float> x(static_cast<size_t>(rdim)), y(static_cast<size_t>(rdim));
+            double dot_xy = 0.0;
+            for (int32_t j = 0; j < rdim; ++j) {
+                x[static_cast<size_t>(j)] = rand_normal_approx(rng);
+                y[static_cast<size_t>(j)] = rand_normal_approx(rng);
+                dot_xy += static_cast<double>(x[static_cast<size_t>(j)]) * y[static_cast<size_t>(j)];
+            }
+
+            std::vector<float> qx(static_cast<size_t>(plan.eff_dim)), qy(static_cast<size_t>(plan.eff_dim));
+            std::vector<float> rec(static_cast<size_t>(plan.eff_dim)), scratch(static_cast<size_t>(plan.eff_dim));
+            plan.transform_one_with_scratch(x.data(), qx.data(), scratch.data());
+            plan.transform_one_with_scratch(y.data(), qy.data(), scratch.data());
+
+            double dot_qxqy = 0.0;
+            for (int32_t j = 0; j < plan.eff_dim; ++j) {
+                dot_qxqy += static_cast<double>(qx[static_cast<size_t>(j)]) * qy[static_cast<size_t>(j)];
+            }
+            const double rel_err = std::fabs(dot_xy - dot_qxqy) / (std::fabs(dot_xy) + 1.0);
+            CHECK_TRUE(rel_err < 2e-5, "Paley-II failed inner-product isometry");
+
+            plan.inverse_one_with_scratch(qx.data(), rec.data(), scratch.data());
+            for (int32_t j = 0; j < rdim; ++j) {
+                CHECK_TRUE(std::fabs(rec[static_cast<size_t>(j)] - x[static_cast<size_t>(j)]) < 1e-4f,
+                           "Paley-II inverse failed on active coordinates");
+            }
+            for (int32_t j = rdim; j < plan.eff_dim; ++j) {
+                CHECK_TRUE(std::fabs(rec[static_cast<size_t>(j)]) < 1e-4f,
+                           "Paley-II inverse failed on zero-padded tail");
+            }
+        }
+    }
+    std::printf("  [PASS] PaleyPlan: 256/256 zero-padding + GF(9)/GF(25) + 2-block seam + non-mult32 auto-pad\n");
+}
+
+static void test_simd_bit_exact_parity() {
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    const int32_t half_dims[] = {16, 48, 80, 160, 192, 384, 704, 768};
+    for (int32_t hd : half_dims) {
+        const int32_t dim = hd * 2;
+        std::vector<uint8_t> rows(4 * static_cast<size_t>(hd));
+        for (auto& b : rows) {
+            rng = splitmix64(rng);
+            b = static_cast<uint8_t>(rng & 0xFFu);
+        }
+        std::vector<float> qf(4 * static_cast<size_t>(dim));
+        for (auto& v : qf) v = rand_normal_approx(rng);
+
+        std::vector<int8_t> q_lo(4 * static_cast<size_t>(hd)), q_hi(4 * static_cast<size_t>(hd));
+        float q_sc[4];
+        for (int q = 0; q < 4; ++q) {
+            prepare_query_i8_split(
+                qf.data() + static_cast<size_t>(q) * dim, dim,
+                q_lo.data() + static_cast<size_t>(q) * hd,
+                q_hi.data() + static_cast<size_t>(q) * hd,
+                q_sc[q]
+            );
+        }
+
+        // Compare `dot_sph4_i8` vs `dot_sph4_i8_4x` vs `dot_sph4_2v_4q` vs scalar reference
+        for (int q = 0; q < 4; ++q) {
+            const int8_t* ql = q_lo.data() + static_cast<size_t>(q) * hd;
+            const int8_t* qh = q_hi.data() + static_cast<size_t>(q) * hd;
+            int32_t s4[4] = {0, 0, 0, 0};
+            dot_sph4_i8_4x(
+                rows.data() + 0 * hd, rows.data() + 1 * hd,
+                rows.data() + 2 * hd, rows.data() + 3 * hd,
+                ql, qh, hd, s4[0], s4[1], s4[2], s4[3]
+            );
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* rp = rows.data() + static_cast<size_t>(r) * hd;
+                int32_t s1 = dot_sph4_i8(rp, ql, qh, hd);
+                int32_t ref = 0;
+                for (int32_t j = 0; j < hd; ++j) {
+                    ref += static_cast<int32_t>(kLloyd4LutI8[rp[j] & 0x0F]) * ql[j]
+                         + static_cast<int32_t>(kLloyd4LutI8[rp[j] >> 4])   * qh[j];
+                }
+                CHECK_TRUE(s1 == ref && s4[r] == ref, "4-bit SIMD integer dot mismatch!");
+            }
+        }
+
+        int32_t m01[2][4], m23[2][4];
+        dot_sph4_2v_4q(
+            rows.data() + 0 * hd, rows.data() + 1 * hd,
+            q_lo.data() + 0 * hd, q_hi.data() + 0 * hd,
+            q_lo.data() + 1 * hd, q_hi.data() + 1 * hd,
+            q_lo.data() + 2 * hd, q_hi.data() + 2 * hd,
+            q_lo.data() + 3 * hd, q_hi.data() + 3 * hd,
+            hd, m01
+        );
+        dot_sph4_2v_4q(
+            rows.data() + 2 * hd, rows.data() + 3 * hd,
+            q_lo.data() + 0 * hd, q_hi.data() + 0 * hd,
+            q_lo.data() + 1 * hd, q_hi.data() + 1 * hd,
+            q_lo.data() + 2 * hd, q_hi.data() + 2 * hd,
+            q_lo.data() + 3 * hd, q_hi.data() + 3 * hd,
+            hd, m23
+        );
+        for (int q = 0; q < 4; ++q) {
+            const int8_t* ql = q_lo.data() + static_cast<size_t>(q) * hd;
+            const int8_t* qh = q_hi.data() + static_cast<size_t>(q) * hd;
+            CHECK_TRUE(m01[0][q] == dot_sph4_i8(rows.data() + 0 * hd, ql, qh, hd), "2v_4q row 0 mismatch");
+            CHECK_TRUE(m01[1][q] == dot_sph4_i8(rows.data() + 1 * hd, ql, qh, hd), "2v_4q row 1 mismatch");
+            CHECK_TRUE(m23[0][q] == dot_sph4_i8(rows.data() + 2 * hd, ql, qh, hd), "2v_4q row 2 mismatch");
+            CHECK_TRUE(m23[1][q] == dot_sph4_i8(rows.data() + 3 * hd, ql, qh, hd), "2v_4q row 3 mismatch");
+        }
+    }
+    std::printf("  [PASS] SIMD Kernels (%s): bit-exact parity across 1x1, 4x1, and 2v_4q Micro-GEMM\n",
+                active_backend_name());
+}
+
+static void test_bitset_and_nested_pool() {
+    // 1. BitsetView non-multiple-of-64 tail & tombstone masking
+    const int32_t N = 137;
+    std::vector<uint64_t> allow(3, 0ULL), del(3, 0ULL);
+    for (int32_t i = 0; i < N; i += 3) {
+        allow[static_cast<size_t>(i) >> 6] |= (1ULL << (i & 63));
+    }
+    for (int32_t i = 0; i < N; i += 6) {
+        del[static_cast<size_t>(i) >> 6] |= (1ULL << (i & 63));
+    }
+    // Set junk bits beyond N=137 in word 2 to ensure tail mask clears them!
+    allow[2] |= ~0ULL << 15;
+
+    BitsetView bv{allow.data(), allow.size(), del.data(), del.size()};
+    int32_t expected_cnt = 0;
+    std::vector<int32_t> expected_ids;
+    for (int32_t i = 0; i < N; ++i) {
+        bool ok = (i % 3 == 0) && (i % 6 != 0);
+        CHECK_TRUE(bv.is_allowed(i) == ok, "BitsetView::is_allowed mismatch");
+        if (ok) {
+            ++expected_cnt;
+            expected_ids.push_back(i);
+        }
+    }
+    CHECK_TRUE(bv.count_allowed(N) == expected_cnt, "BitsetView::count_allowed tail mismatch");
+    std::vector<int32_t> iter_ids;
+    bv.for_each_allowed(N, [&](int32_t id) { iter_ids.push_back(id); });
+    CHECK_TRUE(iter_ids == expected_ids, "BitsetView::for_each_allowed mismatch");
+
+    // 2. Nested ThreadPool::parallel_for (must NOT self-deadlock!)
+    std::atomic<int64_t> total_acc{0};
+    ThreadPool::instance().parallel_for(8, [&](int32_t outer) {
+        ThreadPool::instance().parallel_for(4, [&](int32_t inner) {
+            total_acc.fetch_add(outer * 10 + inner + 1, std::memory_order_relaxed);
+        });
+    });
+    int64_t ref_acc = 0;
+    for (int o = 0; o < 8; ++o)
+        for (int in = 0; in < 4; ++in) ref_acc += o * 10 + in + 1;
+    CHECK_TRUE(total_acc.load() == ref_acc, "Nested ThreadPool::parallel_for sum mismatch");
+    std::printf("  [PASS] BitsetView & ThreadPool: non-64 tail masking + nested parallel_for deadlock-free\n");
+}
+
+static void test_codec_e8_and_mips_extreme_scales() {
+    // 1. E8-240 unit norm & ADC exactness
+    const auto& tbl = E8Tables::instance();
+    for (int c = 0; c < 240; ++c) {
+        float n2 = 0.0f;
+        for (int k = 0; k < 8; ++k) n2 += tbl.roots[c][k] * tbl.roots[c][k];
+        CHECK_TRUE(std::fabs(n2 - 1.0f) < 1e-5f, "E8 root not unit norm");
+    }
+
+    // 2. Extreme MIPS dynamic scales (1e-5 and 1e6) with FP16 rerank ([P0-1] regression gate!)
+    uint64_t rng = 0x777788889999AAAAULL;
+    const int32_t N = 64, raw_dim = 100; // non-multiple of 32!
+    PaleyPlan plan;
+    CHECK_TRUE(plan.init(raw_dim, 20261204u, SignMode::kSplitMix64), "plan init");
+    const int32_t edim = plan.eff_dim; // 128
+
+    for (float scale : {1e-5f, 1.0f, 1e5f}) {
+        std::vector<float> X(static_cast<size_t>(N) * raw_dim);
+        for (auto& v : X) v = rand_normal_approx(rng) * scale;
+
+        const float ms = compute_mips_norm_scale(X.data(), N, raw_dim);
+        std::vector<float> pole;
+        compute_apl_pole_raw(X.data(), N, raw_dim, edim, pole);
+
+        std::vector<uint8_t> p4(static_cast<size_t>(N) * (edim / 2));
+        std::vector<uint16_t> a4(N), b4(N), a1(N), ae8(N);
+        std::vector<uint8_t> p1(static_cast<size_t>(N) * (edim / 8));
+        std::vector<uint8_t> ce8(static_cast<size_t>(N) * (edim / 8));
+        std::vector<uint16_t> fp16(static_cast<size_t>(N) * edim);
+
+        encode_global_batch_cpp(
+            X.data(), N, plan, Metric::kMips, ms, true, pole.data(), nullptr,
+            true, true, true, 4,
+            p4.data(), a4.data(), b4.data(), p1.data(), a1.data(), ce8.data(), ae8.data(), fp16.data()
+        );
+
+        PreparedQueryScratch qs;
+        prepare_raw_query_cpp(X.data(), plan, Metric::kMips, true, false, pole.data(), true, qs);
+
+        // Exact FP32 self-dot of row 0 vs FP16 * mips_norm_scale score AND 4-bit * mips_norm_scale score
+        float exact_dot = dot_fp32(X.data(), X.data(), raw_dim);
+        float fp16_dot  = dot_fp16_f32(fp16.data(), qs.q_pad.data(), raw_dim) * ms;
+        int32_t i8_dot  = dot_sph4_i8(p4.data(), qs.q_lo.data(), qs.q_hi.data(), edim / 2);
+        float sph4_dot  = (fp16_bits_to_f32(b4[0]) * qs.bq
+                         + fp16_bits_to_f32(a4[0]) * (qs.q_scale * kLutI8InvScale * qs.rq_perp) * static_cast<float>(i8_dot)) * ms;
+
+        const float rel_fp16 = std::fabs(fp16_dot - exact_dot) / std::fabs(exact_dot);
+        const float rel_sph4 = std::fabs(sph4_dot - exact_dot) / std::fabs(exact_dot);
+        CHECK_TRUE(rel_fp16 < 5e-3f, "Extreme MIPS FP16 scale mismatch ([P0-1] regression!)");
+        CHECK_TRUE(rel_sph4 < 0.15f, "Extreme MIPS 4-bit scale mismatch");
+    }
+    std::printf("  [PASS] Codec: Bridge 09 E8-240 + Extreme MIPS (1e-5 .. 1e5) FP16/4-bit exact scale parity\n");
+}
+
+static void test_svdb3_mmap_crc_and_oom_guard() {
+    const std::string path = "/tmp/test_svdb3_core_gate.svdb";
+    std::vector<uint8_t> sec_a(384, 0x5Au);
+    std::vector<int64_t> sec_b = {1001, 1002, 1003, 1004};
+
+    Svdb3Header hdr{};
+    std::memcpy(hdr.magic, "SVDB3FLT", 8);
+    hdr.raw_dim = 100;
+    hdr.eff_dim = 128;
+    hdr.ntotal = 4;
+    hdr.flags = kFlagUseApl;
+    hdr.mips_norm_scale = 1.0f;
+
+    Svdb3Writer writer;
+    writer.add_vec(kSecPacked4, sec_a);
+    writer.add_vec(kSecExtIds, sec_b);
+    CHECK_TRUE(writer.write_atomic(path.c_str(), hdr) == Status::kOk, "Svdb3Writer::write_atomic failed");
+
+    // 1. Read-only zero-copy `mmap` open + 64-byte pointer alignment check!
+    {
+        Svdb3Reader rdr;
+        CHECK_TRUE(rdr.open(path.c_str(), "SVDB3FLT", true) == Status::kOk, "Svdb3Reader::open failed");
+        DualStore<uint8_t> st_a;
+        DualStore<int64_t> st_b;
+        CHECK_TRUE(rdr.load_store(kSecPacked4, st_a, true, true, 384) == Status::kOk, "mmap bind packed4");
+        CHECK_TRUE(rdr.load_store(kSecExtIds, st_b, true, true, 4) == Status::kOk, "mmap bind ext_ids");
+        CHECK_TRUE(st_a.is_view() && st_b.is_view(), "DualStore must be in zero-copy view mode");
+        CHECK_TRUE((reinterpret_cast<uintptr_t>(st_a.data()) & 63ULL) == 0ULL, "packed4 mmap pointer not 64B aligned!");
+        CHECK_TRUE((reinterpret_cast<uintptr_t>(st_b.data()) & 63ULL) == 0ULL, "ext_ids mmap pointer not 64B aligned!");
+        CHECK_TRUE(st_b[2] == 1003 && st_a[17] == 0x5Au, "mmap payload mismatch");
+    }
+
+    // 2. Hostile OOM/DoS fuzzing: forge 100-GB `elem_count` in Section 0 -> must return `kErrCorrupt` instantly!
+    {
+        const std::string oom_path = path + ".oom";
+        std::FILE* fsrc = std::fopen(path.c_str(), "rb");
+        std::fseek(fsrc, 0, SEEK_END);
+        size_t sz = static_cast<size_t>(std::ftell(fsrc));
+        std::fseek(fsrc, 0, SEEK_SET);
+        std::vector<uint8_t> buf(sz);
+        CHECK_TRUE(std::fread(buf.data(), 1, sz, fsrc) == sz, "fread");
+        std::fclose(fsrc);
+
+        // Corrupt `elem_count` in first Svdb3Section (offset 64 + 24) to 100 billion!
+        uint64_t huge = 100000000000ULL;
+        std::memcpy(buf.data() + sizeof(Svdb3Header) + offsetof(Svdb3Section, elem_count), &huge, 8);
+        std::FILE* fdst = std::fopen(oom_path.c_str(), "wb");
+        std::fwrite(buf.data(), 1, sz, fdst);
+        std::fclose(fdst);
+
+        Svdb3Reader bad;
+        CHECK_TRUE(bad.open(oom_path.c_str(), "SVDB3FLT", false) == Status::kErrCorrupt,
+                   "Forged 100GB section must be rejected with kErrCorrupt before allocation!");
+        std::remove(oom_path.c_str());
+    }
+
+    // 3. Hostile 1-bit payload flip -> must return `kErrChecksum`!
+    {
+        const std::string crc_path = path + ".crc";
+        std::FILE* fsrc = std::fopen(path.c_str(), "rb");
+        std::fseek(fsrc, 0, SEEK_END);
+        size_t sz = static_cast<size_t>(std::ftell(fsrc));
+        std::fseek(fsrc, 0, SEEK_SET);
+        std::vector<uint8_t> buf(sz);
+        CHECK_TRUE(std::fread(buf.data(), 1, sz, fsrc) == sz, "fread");
+        std::fclose(fsrc);
+
+        buf[128] ^= 0x01u; // flip 1 bit inside 64B-aligned payload
+        std::FILE* fdst = std::fopen(crc_path.c_str(), "wb");
+        std::fwrite(buf.data(), 1, sz, fdst);
+        std::fclose(fdst);
+
+        Svdb3Reader bad_crc;
+        CHECK_TRUE(bad_crc.open(crc_path.c_str(), "SVDB3FLT", true) == Status::kErrChecksum,
+                   "1-bit payload corruption must trigger kErrChecksum!");
+        std::remove(crc_path.c_str());
+    }
+
+    std::remove(path.c_str());
+    std::printf("  [PASS] SVDB3 Container: 64B-aligned zero-copy mmap + FNV-1a CRC + 100GB OOM/DoS guard\n");
+}
+
+#if defined(SPH_TEST_STAGE2)
+static void test_flat_engine_complete() {
+    uint64_t rng = 0x1122334455667788ULL;
+    const int32_t N = 512, nq = 21, raw_dim = 100, top_k = 10;
+    std::vector<float> X(static_cast<size_t>(N) * raw_dim);
+    std::vector<int64_t> ids(static_cast<size_t>(N));
+    for (size_t i = 0; i < X.size(); ++i) X[i] = rand_normal_approx(rng) * 1e4f;
+    for (int32_t i = 0; i < N; ++i) ids[static_cast<size_t>(i)] = 500000LL + i;
+
+    FlatIndex idx;
+    CHECK_TRUE(idx.init(raw_dim, Metric::kMips, kFlagUseApl | kFlagHas1Bit | kFlagHasE8) == Status::kOk, "FlatIndex::init");
+    CHECK_TRUE(idx.add_raw(X.data(), ids.data(), N, 4) == Status::kOk, "FlatIndex::add_raw");
+
+    // 1. Exact parity between `nq=1` (dot4x_64) and `nq=21` (2v_4q Micro-GEMM + tail)
+    std::vector<int64_t> batch_ids(static_cast<size_t>(nq) * top_k);
+    std::vector<float> batch_sc(static_cast<size_t>(nq) * top_k);
+    CHECK_TRUE(idx.search_raw(X.data(), nq, top_k, 0, 40, nullptr, 0, 4, batch_ids.data(), batch_sc.data()) == Status::kOk,
+               "FlatIndex batch search");
+    for (int32_t q = 0; q < nq; ++q) {
+        int64_t s_ids[top_k];
+        float s_sc[top_k];
+        CHECK_TRUE(idx.search_raw(X.data() + static_cast<size_t>(q) * raw_dim, 1, top_k, 0, 40, nullptr, 0, 2, s_ids, s_sc) == Status::kOk,
+                   "FlatIndex 1q search");
+        for (int32_t k = 0; k < top_k; ++k) {
+            CHECK_TRUE(s_ids[k] == batch_ids[static_cast<size_t>(q) * top_k + k], "Flat 1q vs 2v_4q ID mismatch");
+            CHECK_TRUE(std::fabs(s_sc[k] - batch_sc[static_cast<size_t>(q) * top_k + k]) <= 1e-2f * std::fabs(s_sc[k]) + 1e-4f,
+                       "Flat 1q vs 2v_4q score mismatch");
+        }
+    }
+
+    // 2. Delete top-1 of query 0 and verify tombstone removes it
+    int64_t killed = batch_ids[0];
+    int32_t rem_cnt = 0;
+    CHECK_TRUE(idx.remove_ids(&killed, 1, &rem_cnt) == Status::kOk && rem_cnt == 1, "FlatIndex::remove_ids");
+    int64_t after_ids[top_k];
+    float after_sc[top_k];
+    CHECK_TRUE(idx.search_raw(X.data(), 1, top_k, 64, 30, nullptr, 0, 1, after_ids, after_sc) == Status::kOk, "Flat cascade after delete");
+    for (int32_t k = 0; k < top_k; ++k) CHECK_TRUE(after_ids[k] != killed, "Deleted ID leaked in FlatIndex!");
+
+    // 3. Save -> zero-copy `view_mmap` -> verify read-only guard & exact search parity
+    const std::string p = "/tmp/test_svdb3_flat_engine.svdb";
+    CHECK_TRUE(idx.save(p.c_str()) == Status::kOk, "FlatIndex::save");
+    FlatIndex mm;
+    CHECK_TRUE(mm.view_mmap(p.c_str(), true) == Status::kOk, "FlatIndex::view_mmap");
+    CHECK_TRUE(mm.is_readonly_view && mm.packed4.is_view(), "FlatIndex must bind zero-copy mmap");
+    CHECK_TRUE(mm.add_raw(X.data(), nullptr, 1, 1) == Status::kErrReadOnly, "Read-only mmap must reject add_raw");
+
+    int64_t mm_ids[top_k];
+    float mm_sc[top_k];
+    CHECK_TRUE(mm.search_raw(X.data(), 1, top_k, 64, 30, nullptr, 0, 1, mm_ids, mm_sc) == Status::kOk, "Flat mmap search");
+    for (int32_t k = 0; k < top_k; ++k) {
+        CHECK_TRUE(mm_ids[k] == after_ids[k] && std::fabs(mm_sc[k] - after_sc[k]) < 1e-4f, "Flat mmap result mismatch");
+    }
+    std::remove(p.c_str());
+    std::printf("  [PASS] FlatIndex (SVDB3FLT): non-mult32 + extreme MIPS + 2v_4q parity + tombstones + zero-copy mmap\n");
+}
+
+static void test_ivf_engine_complete() {
+    uint64_t rng = 0x99AABBCCDDEEFF01ULL;
+    const int32_t N = 1200, nq = 35, raw_dim = 300, top_k = 10; // 300d -> auto-align 320d!
+    std::vector<float> X(static_cast<size_t>(N) * raw_dim);
+    // Add an anisotropic cone mean + extreme 1e5 MIPS scale to test Local-APL + [P0-1] FP16!
+    for (int32_t i = 0; i < N; ++i) {
+        float cone = 2.0f;
+        for (int32_t j = 0; j < raw_dim; ++j) {
+            X[static_cast<size_t>(i) * raw_dim + j] = ((j == 0 ? cone : 0.0f) + rand_normal_approx(rng)) * 1e5f;
+        }
+    }
+
+    // 1. Test streaming auto-train staging buffer (4 small 300-row chunks without train_raw!) + Local-APL + E8-240
+    IvfIndex ivf;
+    CHECK_TRUE(ivf.init(raw_dim, 32, Metric::kCosine, kFlagUseApl | kFlagLocalApl | kFlagHasE8) == Status::kOk, "IvfIndex::init");
+    for (int c = 0; c < 4; ++c) {
+        CHECK_TRUE(ivf.add_raw(X.data() + static_cast<size_t>(c * 300) * raw_dim, nullptr, 300, 4) == Status::kOk, "IvfIndex chunk add");
+    }
+    CHECK_TRUE(!ivf.is_trained(), "Staging buffer should hold < 32K until search/save/flush");
+
+    // `nq = 35` triggers auto-flush + List-Major `2v x 4q` Micro-GEMM (8 x 4q tiles + 3q tail)!
+    std::vector<int64_t> lm_ids(static_cast<size_t>(nq) * top_k);
+    std::vector<float> lm_sc(static_cast<size_t>(nq) * top_k);
+    CHECK_TRUE(ivf.search_raw(X.data(), nq, top_k, 8, 0, 40, nullptr, 0, 4, lm_ids.data(), lm_sc.data()) == Status::kOk,
+               "IvfIndex List-Major search");
+    CHECK_TRUE(ivf.is_trained() && ivf.ntotal == N, "Auto-train flush failed");
+
+    // Verify 100% exact ID & score parity between Query-Major (`nq=1`) and List-Major `2v x 4q` (`nq=35`)!
+    int32_t self_hits = 0;
+    for (int32_t q = 0; q < nq; ++q) {
+        int64_t qm_ids[top_k];
+        float qm_sc[top_k];
+        CHECK_TRUE(ivf.search_raw(X.data() + static_cast<size_t>(q) * raw_dim, 1, top_k, 8, 0, 40, nullptr, 0, 2, qm_ids, qm_sc) == Status::kOk,
+                   "IvfIndex Query-Major 1q");
+        if (qm_ids[0] == q) ++self_hits;
+        for (int32_t k = 0; k < top_k; ++k) {
+            CHECK_TRUE(qm_ids[k] == lm_ids[static_cast<size_t>(q) * top_k + k],
+                       "IVF Query-Major vs List-Major 2v_4q Top-K ID mismatch!");
+            CHECK_TRUE(std::fabs(qm_sc[k] - lm_sc[static_cast<size_t>(q) * top_k + k]) < 1e-5f,
+                       "IVF Query-Major vs List-Major 2v_4q score mismatch!");
+        }
+    }
+    CHECK_TRUE(self_hits >= nq - 1, "Local-APL + E8-240 self-recall too low");
+
+    // 2. Narrow `< 1%` selectivity filter (only 5 allowed vectors out of 1200 -> 0.41% selectivity!)
+    std::vector<uint64_t> allow((N + 63) / 64, 0ULL);
+    const int32_t allowed_set[5] = {7, 199, 513, 888, 1190};
+    for (int32_t a : allowed_set) allow[static_cast<size_t>(a) >> 6] |= (1ULL << (a & 63));
+    int64_t f_ids[top_k];
+    float f_sc[top_k];
+    CHECK_TRUE(ivf.search_raw(X.data() + 888ULL * raw_dim, 1, top_k, 2, 0, 20, allow.data(), allow.size(), 2, f_ids, f_sc) == Status::kOk,
+               "IVF narrow filter search");
+    CHECK_TRUE(f_ids[0] == 888 && f_ids[4] != -1 && f_ids[5] == -1, "IVF <1% selectivity fallback failed");
+
+    // 3. Extreme MIPS 1e5 + Local-APL + FP16 exact score scale ([P0-1] fix verification!)
+    {
+        IvfIndex mips_ivf;
+        CHECK_TRUE(mips_ivf.init(raw_dim, 16, Metric::kMips, kFlagUseApl | kFlagLocalApl | kFlagHasFp16) == Status::kOk, "MIPS IVF init");
+        CHECK_TRUE(mips_ivf.train_raw(X.data(), 512, 6, 4) == Status::kOk, "MIPS IVF train");
+        CHECK_TRUE(mips_ivf.add_raw(X.data(), nullptr, 512, 4) == Status::kOk, "MIPS IVF add");
+        int64_t m_ids[5];
+        float m_sc[5];
+        CHECK_TRUE(mips_ivf.search_raw(X.data(), 1, 5, 8, 0, 32, nullptr, 0, 2, m_ids, m_sc) == Status::kOk, "MIPS IVF search");
+        float exact0 = dot_fp32(X.data(), X.data(), raw_dim);
+        CHECK_TRUE(m_ids[0] == 0 && std::fabs(m_sc[0] - exact0) / exact0 < 5e-3f,
+                   "Local-APL IVF MIPS 1e5 + FP16 score scale mismatch ([P0-1]!)");
+    }
+
+    // 4. Save -> zero-copy `view_mmap` + `load` -> dynamic append!
+    const std::string p = "/tmp/test_svdb3_ivf_engine.svdb";
+    CHECK_TRUE(ivf.save(p.c_str()) == Status::kOk, "IvfIndex::save");
+    IvfIndex ivf_mm;
+    CHECK_TRUE(ivf_mm.view_mmap(p.c_str(), true) == Status::kOk, "IvfIndex::view_mmap");
+    CHECK_TRUE(ivf_mm.is_readonly_view && ivf_mm.is_csr_flat && ivf_mm.csr_packed4.is_view(), "IVF zero-copy CSR mmap");
+    int64_t mm_ids[top_k], ref_ids[top_k];
+    float mm_sc[top_k], ref_sc[top_k];
+    CHECK_TRUE(ivf.search_raw(X.data(), 1, top_k, 8, 0, 40, nullptr, 0, 1, ref_ids, ref_sc) == Status::kOk, "ref");
+    CHECK_TRUE(ivf_mm.search_raw(X.data(), 1, top_k, 8, 0, 40, nullptr, 0, 1, mm_ids, mm_sc) == Status::kOk, "mm");
+    for (int32_t k = 0; k < top_k; ++k) CHECK_TRUE(mm_ids[k] == ref_ids[k], "IVF mmap parity mismatch");
+
+    IvfIndex ivf_mut;
+    CHECK_TRUE(ivf_mut.load(p.c_str()) == Status::kOk, "IvfIndex::load");
+    CHECK_TRUE(ivf_mut.add_raw(X.data(), nullptr, 100, 2) == Status::kOk && ivf_mut.ntotal == N + 100,
+               "IvfIndex dynamic append after CSR load");
+    std::remove(p.c_str());
+    std::printf("  [PASS] IvfIndex (SVDB3IVF): Auto-Train + Local-APL + List-Major 2v_4q exact parity + <1%% filter + MIPS FP16 + mmap\n");
+}
+
+static void test_hnsw_engine_and_prop2b_reachability() {
+    uint64_t rng = 0x55AA55AA12349876ULL;
+    const int32_t N = 1500, raw_dim = 128, top_k = 10;
+    std::vector<float> X(static_cast<size_t>(N) * raw_dim);
+    for (auto& v : X) v = rand_normal_approx(rng);
+
+    // Tightest degree M=4, M0=8 under multi-threaded chunked insertion (1 + 63 + 1436)
+    // to maximally stress reverse-edge heuristic pruning against Proposition 2(b)(ii)!
+    HnswIndex hnsw;
+    CHECK_TRUE(hnsw.init(raw_dim, 4, 32, Metric::kCosine, kFlagUseApl | kFlagHasE8) == Status::kOk, "HnswIndex::init");
+    CHECK_TRUE(hnsw.add_raw(X.data(), nullptr, 1, 8) == Status::kOk, "Hnsw add 1");
+    CHECK_TRUE(hnsw.add_raw(X.data() + raw_dim, nullptr, 63, 8) == Status::kOk, "Hnsw add 63");
+    CHECK_TRUE(hnsw.add_raw(X.data() + 64ULL * raw_dim, nullptr, N - 64, 8) == Status::kOk, "Hnsw add 1436 parallel");
+
+    for (int32_t u = 0; u < N; ++u) {
+        CHECK_TRUE(hnsw.deg0[static_cast<size_t>(u)] >= 1, "Proposition 2(b)(i) violated: deg0 == 0!");
+    }
+    const int32_t reach = hnsw.count_reachable_layer0();
+    CHECK_TRUE(reach == N, "Proposition 2(b)(ii) violated: Layer-0 not 100% directed-reachable from enter_node!");
+
+    // Broad bridge-node filter (50% even IDs) + Narrow <1% selectivity fallback (only 6 allowed nodes!)
+    std::vector<uint64_t> even_allow((N + 63) / 64, 0ULL);
+    for (int32_t i = 0; i < N; i += 2) even_allow[static_cast<size_t>(i) >> 6] |= (1ULL << (i & 63));
+    int64_t b_ids[top_k];
+    float b_sc[top_k];
+    CHECK_TRUE(hnsw.search_raw(X.data() + 400ULL * raw_dim, 1, top_k, 64, 30, even_allow.data(), even_allow.size(), 1, b_ids, b_sc) == Status::kOk,
+               "HNSW broad filter");
+    CHECK_TRUE(b_ids[0] == 400, "HNSW bridge-node broad filter missed exact match");
+    for (int32_t k = 0; k < top_k; ++k) CHECK_TRUE((b_ids[k] & 1) == 0, "HNSW broad filter returned odd ID!");
+
+    std::vector<uint64_t> narrow_allow((N + 63) / 64, 0ULL);
+    const int32_t keep6[6] = {11, 222, 777, 999, 1234, 1499};
+    for (int32_t id : keep6) narrow_allow[static_cast<size_t>(id) >> 6] |= (1ULL << (id & 63));
+    CHECK_TRUE(hnsw.search_raw(X.data() + 1234ULL * raw_dim, 1, top_k, 64, 30, narrow_allow.data(), narrow_allow.size(), 1, b_ids, b_sc) == Status::kOk,
+               "HNSW narrow filter");
+    CHECK_TRUE(b_ids[0] == 1234 && b_ids[5] != -1 && b_ids[6] == -1, "HNSW narrow selectivity fallback failed");
+
+    // Save -> zero-copy `view_mmap` -> verify 100% reachability & search parity!
+    const std::string p = "/tmp/test_svdb3_hnsw_engine.svdb";
+    CHECK_TRUE(hnsw.save(p.c_str()) == Status::kOk, "HnswIndex::save");
+    HnswIndex hnsw_mm;
+    CHECK_TRUE(hnsw_mm.view_mmap(p.c_str(), true) == Status::kOk, "HnswIndex::view_mmap");
+    CHECK_TRUE(hnsw_mm.is_readonly_view && hnsw_mm.is_upper_csr_flat && hnsw_mm.adj0.is_view(), "HNSW zero-copy mmap");
+    CHECK_TRUE(hnsw_mm.count_reachable_layer0() == N, "HNSW mmap reachability");
+
+    int64_t ref_ids[top_k], mm_ids[top_k];
+    float ref_sc[top_k], mm_sc[top_k];
+    CHECK_TRUE(hnsw.search_raw(X.data(), 1, top_k, 64, 30, nullptr, 0, 1, ref_ids, ref_sc) == Status::kOk, "hnsw ref");
+    CHECK_TRUE(hnsw_mm.search_raw(X.data(), 1, top_k, 64, 30, nullptr, 0, 1, mm_ids, mm_sc) == Status::kOk, "hnsw mm");
+    for (int32_t k = 0; k < top_k; ++k) CHECK_TRUE(ref_ids[k] == mm_ids[k], "HNSW mmap parity mismatch");
+    std::remove(p.c_str());
+    std::printf("  [PASS] HnswIndex (SVDB3HNS): 1500/1500 (100%%) Layer-0 directed reachability (M=4) + bridge/narrow filters + mmap\n");
+}
+
+static void test_16_thread_concurrent_rw_torture() {
+    uint64_t rng = 0xABCDEF0123456789ULL;
+    const int32_t raw_dim = 64, init_n = 256, add_chunks = 6, chunk_sz = 32;
+    std::vector<float> X(static_cast<size_t>(init_n + add_chunks * chunk_sz) * raw_dim);
+    for (auto& v : X) v = rand_normal_approx(rng);
+
+    FlatIndex flat;
+    IvfIndex  ivf;
+    HnswIndex hnsw;
+    CHECK_TRUE(flat.init(raw_dim, Metric::kCosine, kFlagUseApl) == Status::kOk, "flat init");
+    CHECK_TRUE(ivf.init(raw_dim, 16, Metric::kCosine, kFlagUseApl | kFlagLocalApl) == Status::kOk, "ivf init");
+    CHECK_TRUE(hnsw.init(raw_dim, 8, 32, Metric::kCosine, kFlagUseApl) == Status::kOk, "hnsw init");
+
+    CHECK_TRUE(flat.add_raw(X.data(), nullptr, init_n, 2) == Status::kOk, "flat seed");
+    CHECK_TRUE(ivf.train_raw(X.data(), init_n, 4, 2) == Status::kOk, "ivf train");
+    CHECK_TRUE(ivf.add_raw(X.data(), nullptr, init_n, 2) == Status::kOk, "ivf seed");
+    CHECK_TRUE(hnsw.add_raw(X.data(), nullptr, init_n, 2) == Status::kOk, "hnsw seed");
+
+    std::atomic<bool> writers_done{false};
+    std::vector<std::thread> threads;
+
+    // 12 concurrent reader threads hammering 1q and batch searches
+    for (int r = 0; r < 12; ++r) {
+        threads.emplace_back([&, r]() {
+            int64_t ids[4 * 5];
+            float sc[4 * 5];
+            int iter = 0;
+            while (!writers_done.load(std::memory_order_acquire) || iter < 4) {
+                const float* qptr = X.data() + static_cast<size_t>((r * 7 + iter) % init_n) * raw_dim;
+                CHECK_TRUE(flat.search_raw(qptr, 4, 5, 0, 0, nullptr, 0, 1, ids, sc) == Status::kOk, "concurrent flat read");
+                CHECK_TRUE(ivf.search_raw(qptr, 4, 5, 4, 0, 0, nullptr, 0, 1, ids, sc) == Status::kOk, "concurrent ivf read");
+                CHECK_TRUE(hnsw.search_raw(qptr, 2, 5, 24, 0, nullptr, 0, 1, ids, sc) == Status::kOk, "concurrent hnsw read");
+                ++iter;
+            }
+        });
+    }
+
+    // 4 concurrent writer threads appending batches and deleting IDs ([P0-3] regression gate!)
+    std::atomic<int32_t> next_chunk{0};
+    for (int w = 0; w < 4; ++w) {
+        threads.emplace_back([&]() {
+            while (true) {
+                int32_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (c >= add_chunks) break;
+                const float* cptr = X.data() + static_cast<size_t>(init_n + c * chunk_sz) * raw_dim;
+                CHECK_TRUE(flat.add_raw(cptr, nullptr, chunk_sz, 2) == Status::kOk, "concurrent flat add");
+                CHECK_TRUE(ivf.add_raw(cptr, nullptr, chunk_sz, 2) == Status::kOk, "concurrent ivf add");
+                CHECK_TRUE(hnsw.add_raw(cptr, nullptr, chunk_sz, 2) == Status::kOk, "concurrent hnsw add");
+                int64_t del_id = static_cast<int64_t>(c * 3 + 1);
+                CHECK_TRUE(flat.remove_ids(&del_id, 1) == Status::kOk, "concurrent flat del");
+                CHECK_TRUE(ivf.remove_ids(&del_id, 1) == Status::kOk, "concurrent ivf del");
+                CHECK_TRUE(hnsw.remove_ids(&del_id, 1) == Status::kOk, "concurrent hnsw del");
+            }
+        });
+    }
+
+    for (size_t i = 12; i < threads.size(); ++i) threads[i].join();
+    writers_done.store(true, std::memory_order_release);
+    for (size_t i = 0; i < 12; ++i) threads[i].join();
+
+    const int32_t expected_n = init_n + add_chunks * chunk_sz;
+    CHECK_TRUE(flat.ntotal == expected_n && ivf.ntotal == expected_n && hnsw.ntotal == expected_n, "Concurrent ntotal mismatch");
+    CHECK_TRUE(hnsw.count_reachable_layer0() == expected_n, "Concurrent HNSW Layer-0 100% reachability broken!");
+    std::printf("  [PASS] 16-Thread Concurrent Read/Write/Delete Torture: 0 races, 0 UAF, 100%% HNSW reachability\n");
+}
+
+static Status clone_svdb3_omitting_or_patching(
+    const char* src_path,
+    const char expected_magic[8],
+    const char* dst_path,
+    uint32_t omit_tag,
+    uint32_t patch_i32_tag = 0,
+    size_t patch_i32_idx = 0,
+    int32_t patch_i32_val = 0)
+{
+    Svdb3Reader rd;
+    Status st = rd.open(src_path, expected_magic, true);
+    if (st != Status::kOk) return st;
+
+    Svdb3Writer wr;
+    std::vector<int32_t> patched_buf;
+    const uint8_t* base = rd.mmap_region->data();
+    for (const auto& s : rd.sections) {
+        if (s.tag == omit_tag) continue;
+        if (patch_i32_tag != 0 && s.tag == patch_i32_tag && s.elem_bytes == sizeof(int32_t)) {
+            patched_buf.resize(static_cast<size_t>(s.elem_count));
+            std::memcpy(patched_buf.data(), base + s.offset, static_cast<size_t>(s.byte_len));
+            if (patch_i32_idx < patched_buf.size()) patched_buf[patch_i32_idx] = patch_i32_val;
+            wr.add_vec(s.tag, patched_buf);
+        } else {
+            wr.add_section(s.tag, base + s.offset, s.elem_bytes, s.elem_count);
+        }
+    }
+    return wr.write_atomic(dst_path, rd.header);
+}
+
+static void test_redteam_audit_regressions() {
+    // 1. [Math-P0-3] & [Pub-P1-2]: align_dim32 & PaleyPlan dimension cap / signed overflow guards
+    CHECK_TRUE(align_dim32(0) == 0 && align_dim32(-7) == 0, "align_dim32 non-positive");
+    CHECK_TRUE(align_dim32(INT32_MAX - 7) == 0, "align_dim32 INT32_MAX-7 UB guard");
+    CHECK_TRUE(align_dim32(kMaxSupportedDim + 1) == 0, "align_dim32 > kMaxSupportedDim guard");
+    PaleyPlan p_bad1, p_bad2, p_20k;
+    CHECK_TRUE(!p_bad1.init(INT32_MAX - 7, 1u), "PaleyPlan INT32_MAX-7 rejected");
+    CHECK_TRUE(!p_bad2.init(1050016, 1u), "PaleyPlan 1050016 rejected");
+    CHECK_TRUE(p_20k.init(20000, 77u) && p_20k.eff_dim == 32768 &&
+               p_20k.blocks.size() == 1 && p_20k.blocks[0].m == 1 && p_20k.blocks[0].p == 32768,
+               "PaleyPlan dim=20000 pow2 fallback");
+
+    // 2. [Math-P1-1]: Global-APL polar cap exact transverse norm (theta ~ 0.99 deg < 1.26 deg)
+    {
+        FlatIndex f_cap;
+        CHECK_TRUE(f_cap.init(64, Metric::kCosine, kFlagUseApl, 20261204u) == Status::kOk, "f_cap init");
+        std::vector<float> pole(64, 0.0f);
+        pole[0] = 1.0f;
+        int64_t id0 = 100;
+        CHECK_TRUE(f_cap.add_raw(pole.data(), &id0, 1, 1) == Status::kOk, "f_cap pole");
+
+        const float cos_t = 0.99985f;
+        const float sin_t = std::sqrt(1.0f - cos_t * cos_t);
+        std::vector<float> cap_vecs(2 * 64, 0.0f);
+        cap_vecs[0] = cos_t; cap_vecs[1] =  sin_t;
+        cap_vecs[64] = cos_t; cap_vecs[65] = -sin_t;
+        int64_t cap_ids[2] = {101, 102};
+        CHECK_TRUE(f_cap.add_raw(cap_vecs.data(), cap_ids, 2, 1) == Status::kOk, "f_cap cap_vecs");
+        CHECK_TRUE(fp16_bits_to_f32(f_cap.alpha4.data()[1]) > 1e-4f && fp16_bits_to_f32(f_cap.alpha4.data()[2]) > 1e-4f,
+                   "[Math-P1-1] alpha4 must not collapse to 0 inside 1.26-deg polar cap");
+
+        int64_t out_ids[3];
+        float out_sc[3];
+        CHECK_TRUE(f_cap.search_raw(cap_vecs.data(), 1, 3, 0, 0, nullptr, 0, 1, out_ids, out_sc) == Status::kOk,
+                   "f_cap search +");
+        CHECK_TRUE(out_ids[0] == 101, "[Math-P1-1] polar cap + direction top-1");
+        CHECK_TRUE(f_cap.search_raw(cap_vecs.data() + 64, 1, 3, 0, 0, nullptr, 0, 1, out_ids, out_sc) == Status::kOk,
+                   "f_cap search -");
+        CHECK_TRUE(out_ids[0] == 102, "[Math-P1-1] polar cap - direction top-1");
+    }
+
+    // 3. [Math-P1-2]: compute_mips_norm_scale full N-row scan (N > 16384) & small-norm fidelity
+    {
+        const int32_t nt_tail = 16400;
+        const int32_t d_tail = 32;
+        std::vector<float> X_tail(static_cast<size_t>(nt_tail) * d_tail, 0.0f);
+        for (int32_t i = 0; i < nt_tail - 1; ++i) X_tail[static_cast<size_t>(i) * d_tail] = 1.0f;
+        X_tail[static_cast<size_t>(nt_tail - 1) * d_tail] = 200000.0f; // > FP16 max 65504, located past row 16384!
+
+        const float sc_tail = compute_mips_norm_scale(X_tail.data(), nt_tail, d_tail);
+        CHECK_TRUE(std::fabs(sc_tail - (200000.0f / 64.0f)) < 1e-2f,
+                   "[Math-P1-2] compute_mips_norm_scale scanned past row 16384");
+
+        FlatIndex f_mips_tail;
+        CHECK_TRUE(f_mips_tail.init(d_tail, Metric::kMips, kFlagUseApl | kFlagHasFp16, 20261204u) == Status::kOk,
+                   "f_mips_tail init");
+        CHECK_TRUE(f_mips_tail.add_raw(X_tail.data(), nullptr, nt_tail, 2) == Status::kOk, "f_mips_tail add");
+        int64_t tid = -1;
+        float tsc = 0.0f;
+        CHECK_TRUE(f_mips_tail.search_raw(X_tail.data() + static_cast<size_t>(nt_tail - 1) * d_tail,
+                                          1, 1, 0, 8, nullptr, 0, 1, &tid, &tsc) == Status::kOk,
+                   "f_mips_tail search");
+        CHECK_TRUE(tid == nt_tail - 1 && std::fabs(tsc - 4.0e10f) / 4.0e10f < 0.01f,
+                   "[Math-P1-2] MIPS outlier past row 16384 unsaturated");
+
+        std::vector<float> X_small(32 * 32, 0.0f);
+        for (int i = 0; i < 32; ++i) X_small[static_cast<size_t>(i) * 32 + (i % 32)] = 1.0e-2f;
+        const float sc_small = compute_mips_norm_scale(X_small.data(), 32, 32);
+        CHECK_TRUE(std::fabs(sc_small - (1.0e-2f / 64.0f)) < 1e-6f,
+                   "[Math-P1-2] small-norm MIPS divisor s_norm = R_max / 64 active");
+    }
+
+    // 4. [Math-P0-2]: Calibrated Sheppard arcsine 1-bit transverse shortlist (Flat & IVF Local-APL)
+    {
+        const int32_t d1 = 128;
+        const int32_t n_cone = 64;
+        uint64_t st = 0xCAFEBABE12345678ULL;
+        std::vector<float> X_cone(static_cast<size_t>(n_cone + 4) * d1, 0.0f);
+        for (int32_t i = 0; i < n_cone; ++i) {
+            float* row = X_cone.data() + static_cast<size_t>(i) * d1;
+            row[0] = 0.85f;
+            float norm_perp = 0.0f;
+            for (int32_t j = 1; j < d1; ++j) {
+                row[j] = rand_normal_approx(st);
+                norm_perp += row[j] * row[j];
+            }
+            const float scale = std::sqrt(1.0f - 0.85f * 0.85f) / std::sqrt(norm_perp);
+            for (int32_t j = 1; j < d1; ++j) row[j] *= scale;
+        }
+        // Add 4 orthogonal distractors (beta ~ 0) that previously hijacked uncalibrated O(sqrt(D)) 1-bit scores
+        for (int32_t k = 0; k < 4; ++k) {
+            X_cone[static_cast<size_t>(n_cone + k) * d1 + 1 + k] = 1.0f;
+        }
+
+        FlatIndex f_1b;
+        CHECK_TRUE(f_1b.init(d1, Metric::kCosine, kFlagUseApl | kFlagHas1Bit, 20261204u) == Status::kOk, "f_1b init");
+        CHECK_TRUE(f_1b.add_raw(X_cone.data(), nullptr, n_cone + 4, 1) == Status::kOk, "f_1b add");
+
+        int32_t hits_flat = 0;
+        for (int32_t i = 0; i < n_cone; ++i) {
+            int64_t oid = -1;
+            float osc = 0.0f;
+            CHECK_TRUE(f_1b.search_raw(X_cone.data() + static_cast<size_t>(i) * d1,
+                                       1, 1, 8, 0, nullptr, 0, 1, &oid, &osc) == Status::kOk, "f_1b search");
+            if (oid == i) ++hits_flat;
+        }
+        CHECK_TRUE(hits_flat >= 60, "[Math-P0-2] Flat 1b->4b cascade preserves 0.85-pole cone top-1");
+
+        IvfIndex ivf_1b;
+        CHECK_TRUE(ivf_1b.init(d1, 4, Metric::kCosine, kFlagUseApl | kFlagLocalApl | kFlagHas1Bit, 20261204u) == Status::kOk,
+                   "ivf_1b init");
+        CHECK_TRUE(ivf_1b.add_raw(X_cone.data(), nullptr, n_cone + 4, 1) == Status::kOk, "ivf_1b add");
+        int32_t hits_ivf = 0;
+        for (int32_t i = 0; i < n_cone; ++i) {
+            int64_t oid = -1;
+            float osc = 0.0f;
+            CHECK_TRUE(ivf_1b.search_raw(X_cone.data() + static_cast<size_t>(i) * d1,
+                                         1, 1, 4, 12, 0, nullptr, 0, 1, &oid, &osc) == Status::kOk, "ivf_1b search");
+            if (oid == i) ++hits_ivf;
+        }
+        CHECK_TRUE(hits_ivf >= 58, "[Math-P0-2] IVF Local-APL 1b->4b cascade preserves cone top-1");
+    }
+
+    // 5. [Math-P0-1] & [Pub-P0-1]: HNSW Star-Bridge save->load->add_raw pin persistence, fallback BFS & corrupt node_base
+    {
+        const int32_t dh = 32;
+        uint64_t st = 0x13579BDF2468ACE0ULL;
+        auto make_cone_vec = [&](float* dst, float c0) {
+            dst[0] = c0;
+            float np2 = 0.0f;
+            for (int32_t j = 1; j < dh; ++j) {
+                dst[j] = rand_normal_approx(st);
+                np2 += dst[j] * dst[j];
+            }
+            const float sc = std::sqrt(std::max(0.0f, 1.0f - c0 * c0)) / std::sqrt(np2);
+            for (int32_t j = 1; j < dh; ++j) dst[j] *= sc;
+        };
+
+        std::vector<float> X21(21 * dh, 0.0f);
+        X21[0] = 1.0f;
+        for (int i = 1; i <= 8; ++i) make_cone_vec(X21.data() + i * dh, 0.95f);
+        for (int i = 9; i < 21; ++i) make_cone_vec(X21.data() + i * dh, -0.95f);
+
+        std::vector<float> X12(12 * dh, 0.0f);
+        for (int i = 0; i < 12; ++i) make_cone_vec(X12.data() + i * dh, 0.98f);
+
+        const char* p_full   = "/tmp/dot_sph_rt_hnsw_full.svdb3";
+        const char* p_nopin  = "/tmp/dot_sph_rt_hnsw_nopin.svdb3";
+        const char* p_nomu   = "/tmp/dot_sph_rt_hnsw_nomu.svdb3";
+        const char* p_badub  = "/tmp/dot_sph_rt_hnsw_badub.svdb3";
+        const char kMagHnsw[8] = {'S','V','D','B','3','H','N','S'};
+
+        HnswIndex h1;
+        CHECK_TRUE(h1.init(dh, 4, 16, Metric::kCosine, kFlagUseApl, 20261204u) == Status::kOk, "h1 init");
+        CHECK_TRUE(h1.add_raw(X21.data(), nullptr, 21, 1) == Status::kOk, "h1 add 21");
+        CHECK_TRUE(h1.count_reachable_layer0() == 21, "h1 pre-save 21/21");
+        CHECK_TRUE(h1.save(p_full) == Status::kOk, "h1 save");
+
+        // (a) Standard reload with kSecPinned0 = 35
+        HnswIndex h2;
+        CHECK_TRUE(h2.load(p_full) == Status::kOk, "h2 load");
+        CHECK_TRUE(h2.add_raw(X12.data(), nullptr, 12, 1) == Status::kOk, "h2 add 12");
+        CHECK_TRUE(h2.count_reachable_layer0() == 33, "[Math-P0-1] 33/33 reachable after save->load->add_raw");
+
+        // (b) Legacy SVDB3HNS without kSecPinned0 -> degree-balanced 2-queue BFS pin reconstruction
+        CHECK_TRUE(clone_svdb3_omitting_or_patching(p_full, kMagHnsw, p_nopin, kSecPinned0) == Status::kOk,
+                   "strip kSecPinned0");
+        HnswIndex h3;
+        CHECK_TRUE(h3.load(p_nopin) == Status::kOk, "h3 load without kSecPinned0");
+        CHECK_TRUE(h3.add_raw(X12.data(), nullptr, 12, 1) == Status::kOk, "h3 add 12");
+        CHECK_TRUE(h3.count_reachable_layer0() == 33, "[Math-P0-1] 33/33 reachable via fallback pin BFS");
+
+        // (c) [Pub-P1-4]: SVDB3HNS missing mandatory kSecMuPole when kFlagUseApl & ntotal > 0
+        CHECK_TRUE(clone_svdb3_omitting_or_patching(p_full, kMagHnsw, p_nomu, kSecMuPole) == Status::kOk,
+                   "strip kSecMuPole");
+        HnswIndex h_nomu;
+        CHECK_TRUE(h_nomu.load(p_nomu) == Status::kErrCorrupt && h_nomu.view_mmap(p_nomu) == Status::kErrCorrupt,
+                   "[Pub-P1-4] missing kSecMuPole rejected");
+
+        // (d) [Pub-P0-1]: Corrupted intermediate node_base[1] = 200000000 with valid FNV-1a64 CRC
+        CHECK_TRUE(clone_svdb3_omitting_or_patching(p_full, kMagHnsw, p_badub, 0,
+                                                    kSecUpperOffsets, 1, 200000000) == Status::kOk,
+                   "patch node_base[1]=200000000");
+        HnswIndex h_badub;
+        CHECK_TRUE(h_badub.load(p_badub) == Status::kErrCorrupt && h_badub.view_mmap(p_badub) == Status::kErrCorrupt,
+                   "[Pub-P0-1] corrupt intermediate node_base rejected before OOB");
+
+        std::remove(p_full);
+        std::remove(p_nopin);
+        std::remove(p_nomu);
+        std::remove(p_badub);
+    }
+
+    // 6. [Pub-P0-2] & [Pub-P1-3]: HNSW custom seed=42 persistence (kSecPlanSeed=36) & mixed add_raw + add_batch_encoded
+    {
+        const int32_t ds = 128;
+        const int32_t ns = 50;
+        uint64_t st = 0x9988776655443322ULL;
+        std::vector<float> Xs(static_cast<size_t>(ns) * ds);
+        for (float& v : Xs) v = rand_normal_approx(st);
+
+        const char* p_seed = "/tmp/dot_sph_rt_hnsw_seed42.svdb3";
+        HnswIndex hs;
+        CHECK_TRUE(hs.init(ds, 16, 48, Metric::kCosine, 0u /* use_apl=false! */, 42u) == Status::kOk, "hs init seed=42");
+        CHECK_TRUE(hs.add_raw(Xs.data(), nullptr, ns, 2) == Status::kOk, "hs add");
+        CHECK_TRUE(hs.save(p_seed) == Status::kOk, "hs save");
+
+        HnswIndex hs_ram, hs_mm;
+        CHECK_TRUE(hs_ram.load(p_seed) == Status::kOk && hs_ram.plan.seed == 42u, "[Pub-P0-2] load restores seed=42");
+        CHECK_TRUE(hs_mm.view_mmap(p_seed) == Status::kOk && hs_mm.plan.seed == 42u, "[Pub-P0-2] mmap restores seed=42");
+
+        int32_t hits_ram = 0, hits_mm = 0;
+        for (int32_t i = 0; i < ns; ++i) {
+            int64_t id_r = -1, id_m = -1;
+            float sc_r = 0.0f, sc_m = 0.0f;
+            CHECK_TRUE(hs_ram.search_raw(Xs.data() + static_cast<size_t>(i) * ds, 1, 1, 48, 0, nullptr, 0, 1, &id_r, &sc_r) == Status::kOk, "hs_ram q");
+            CHECK_TRUE(hs_mm.search_raw(Xs.data() + static_cast<size_t>(i) * ds, 1, 1, 48, 0, nullptr, 0, 1, &id_m, &sc_m) == Status::kOk, "hs_mm q");
+            if (id_r == i) ++hits_ram;
+            if (id_m == i) ++hits_mm;
+        }
+        CHECK_TRUE(hits_ram == ns && hits_mm == ns, "[Pub-P0-2] seed=42 50/50 R@1 after load & mmap");
+        std::remove(p_seed);
+
+        // [Pub-P1-3]: add_raw with custom ext_ids followed by legacy add_batch_encoded
+        HnswIndex h_mix;
+        CHECK_TRUE(h_mix.init(32, 8, 24, Metric::kCosine, 0u, 7u) == Status::kOk, "h_mix init");
+        int64_t custom_ids[8] = {900, 901, 902, 903, 904, 905, 906, 907};
+        CHECK_TRUE(h_mix.add_raw(Xs.data(), custom_ids, 8, 1) == Status::kOk, "h_mix add_raw custom_ids");
+        std::vector<uint8_t> dummy_p4(4 * 16, 0x88);
+        std::vector<uint16_t> dummy_a4(4, f32_to_fp16_bits(0.05f));
+        h_mix.add_batch_encoded(dummy_p4.data(), dummy_a4.data(), nullptr, nullptr, nullptr, nullptr, 4, 7u, 1);
+        int64_t mix_ids[12];
+        float mix_sc[12];
+        CHECK_TRUE(h_mix.search_raw(Xs.data(), 1, 12, 24, 0, nullptr, 0, 1, mix_ids, mix_sc) == Status::kOk,
+                   "[Pub-P1-3] mixed add_raw(ids)+add_batch_encoded search OOB-free");
+    }
+
+    // 7. [Pub-P0-4]: 72-byte SVDB3IVF OOM/DoS bomb (ntotal=0, n_sections=0, param1=2000000000)
+    {
+        const char* p_oom = "/tmp/dot_sph_rt_ivf_oom72.svdb3";
+        const char kMagIvf[8] = {'S','V','D','B','3','I','V','F'};
+        Svdb3Header hdr{};
+        std::memcpy(hdr.magic, kMagIvf, 8);
+        hdr.raw_dim = 128;
+        hdr.eff_dim = 128;
+        hdr.ntotal = 0;
+        hdr.flags = kFlagUseApl;
+        hdr.param1 = 2000000000; // 2e9 lists!
+        hdr.mips_norm_scale = 1.0f;
+        Svdb3Writer wr;
+        CHECK_TRUE(wr.write_atomic(p_oom, hdr) == Status::kOk, "write 72B OOM header");
+
+        IvfIndex ivf_oom;
+        CHECK_TRUE(ivf_oom.load(p_oom) == Status::kErrCorrupt && ivf_oom.view_mmap(p_oom) == Status::kErrCorrupt,
+                   "[Pub-P0-4] 72-byte 288GB OOM header rejected with kErrCorrupt and 0 B allocated");
+        std::remove(p_oom);
+    }
+
+    std::printf("  [PASS] Red-Team Track A + Track B Regressions (P0/P1/P2 Math, SIMD, HNSW Pins/Seed, Mmap & OOM Guards)\n");
+}
+
+static void test_deep_boundary_and_edge_effects() {
+    // 1. [Edge-1]: Multi-Batch Streaming & Post-Train MIPS Dynamic Scale Adaptation (0 -> 1e-4 -> 1.0 -> 2e5!)
+    {
+        const int32_t d = 64;
+        uint64_t st = 0x777788889999AAAAULL;
+        auto make_scaled_batch = [&](int32_t n, float target_norm) {
+            std::vector<float> B(static_cast<size_t>(n) * d, 0.0f);
+            if (target_norm <= 0.0f) return B;
+            for (int32_t i = 0; i < n; ++i) {
+                float* r = B.data() + static_cast<size_t>(i) * d;
+                double n2 = 0.0;
+                for (int32_t j = 0; j < d; ++j) {
+                    r[j] = rand_normal_approx(st);
+                    n2 += static_cast<double>(r[j]) * r[j];
+                }
+                const float mul = target_norm / static_cast<float>(std::sqrt(n2));
+                for (int32_t j = 0; j < d; ++j) r[j] *= mul;
+            }
+            return B;
+        };
+
+        auto B_zero  = make_scaled_batch(8,  0.0f);
+        auto B_micro = make_scaled_batch(16, 1.0e-4f);
+        auto B_unit  = make_scaled_batch(32, 1.0f);
+        auto B_huge  = make_scaled_batch(16, 2.0e5f); // > FP16 max 65,504!
+
+        const uint32_t fl_fh = kFlagUseApl | kFlagHasE8 | kFlagHasFp16;
+        FlatIndex fl;
+        HnswIndex hn;
+        IvfIndex iv;
+        CHECK_TRUE(fl.init(d, Metric::kMips, fl_fh | kFlagHas1Bit, 11u) == Status::kOk, "fl mips stream init");
+        CHECK_TRUE(hn.init(d, 8, 32, Metric::kMips, fl_fh, 11u) == Status::kOk, "hn mips stream init");
+        CHECK_TRUE(iv.init(d, 4, Metric::kMips, fl_fh | kFlagLocalApl | kFlagHas1Bit, 11u) == Status::kOk, "iv mips stream init");
+
+        // Train IVF on unit vectors, then stream 0 -> 1e-4 -> 1.0 -> 2e5!
+        CHECK_TRUE(iv.train_raw(B_unit.data(), 32, 6, 1) == Status::kOk, "iv train unit");
+        for (const auto& batch_pair : std::vector<std::pair<const std::vector<float>*, int32_t>>{
+                 {&B_zero, 8}, {&B_micro, 16}, {&B_unit, 32}, {&B_huge, 16}}) {
+            CHECK_TRUE(fl.add_raw(batch_pair.first->data(), nullptr, batch_pair.second, 2) == Status::kOk, "fl stream add");
+            CHECK_TRUE(hn.add_raw(batch_pair.first->data(), nullptr, batch_pair.second, 2) == Status::kOk, "hn stream add");
+            CHECK_TRUE(iv.add_raw(batch_pair.first->data(), nullptr, batch_pair.second, 2) == Status::kOk, "iv stream add");
+        }
+
+        // Query one of the 2e5 huge vectors (global ID = 8 + 16 + 32 + 5 = 61): exact IP = 4e10
+        const float* q_huge = B_huge.data() + 5ULL * d;
+        const int64_t exp_id = 8 + 16 + 32 + 5;
+        int64_t id_f = -1, id_h = -1, id_i = -1;
+        float sc_f = 0.0f, sc_h = 0.0f, sc_i = 0.0f;
+        CHECK_TRUE(fl.search_raw(q_huge, 1, 1, 0, 8, nullptr, 0, 1, &id_f, &sc_f) == Status::kOk, "fl huge q");
+        CHECK_TRUE(hn.search_raw(q_huge, 1, 1, 48, 8, nullptr, 0, 1, &id_h, &sc_h) == Status::kOk, "hn huge q");
+        CHECK_TRUE(iv.search_raw(q_huge, 1, 1, 4, 0, 8, nullptr, 0, 1, &id_i, &sc_i) == Status::kOk, "iv huge q");
+        CHECK_TRUE(id_f == exp_id && std::fabs(sc_f - 4.0e10f) / 4.0e10f < 0.01f, "[Edge-1] Flat multi-batch MIPS 2e5 unsaturated");
+        CHECK_TRUE(id_h == exp_id && std::fabs(sc_h - 4.0e10f) / 4.0e10f < 0.01f, "[Edge-1] HNSW multi-batch MIPS 2e5 unsaturated");
+        CHECK_TRUE(id_i == exp_id && std::fabs(sc_i - 4.0e10f) / 4.0e10f < 0.01f, "[Edge-1] IVF post-unit-train MIPS 2e5 unsaturated");
+    }
+
+    // 2. [Edge-2]: "Deleted-Cluster Crater" Completeness in Tombstoned HNSW & IVF (Local-APL + E8)
+    {
+        const int32_t d = 64;
+        const int32_t n_a = 350, n_b = 150; // 70% Cluster A deleted -> 30% Cluster B alive (>> 2% threshold!)
+        uint64_t st = 0xABCDEF0123456789ULL;
+        std::vector<float> X(static_cast<size_t>(n_a + n_b) * d, 0.0f);
+        std::vector<int64_t> kill_a(static_cast<size_t>(n_a));
+        for (int32_t i = 0; i < n_a; ++i) {
+            kill_a[static_cast<size_t>(i)] = i;
+            X[static_cast<size_t>(i) * d + 0] = 5.0f;
+            for (int32_t j = 1; j < d; ++j) X[static_cast<size_t>(i) * d + j] = 0.1f * rand_normal_approx(st);
+        }
+        for (int32_t i = n_a; i < n_a + n_b; ++i) {
+            X[static_cast<size_t>(i) * d + 0] = -5.0f;
+            for (int32_t j = 1; j < d; ++j) X[static_cast<size_t>(i) * d + j] = 0.1f * rand_normal_approx(st);
+        }
+
+        HnswIndex hn;
+        IvfIndex iv;
+        CHECK_TRUE(hn.init(d, 4, 16, Metric::kCosine, kFlagUseApl | kFlagHasE8, 33u) == Status::kOk, "crater hn init");
+        CHECK_TRUE(iv.init(d, 8, Metric::kCosine, kFlagUseApl | kFlagLocalApl | kFlagHasE8, 33u) == Status::kOk, "crater iv init");
+        CHECK_TRUE(hn.add_raw(X.data(), nullptr, n_a + n_b, 2) == Status::kOk, "crater hn add");
+        CHECK_TRUE(iv.train_raw(X.data(), n_a + n_b, 8, 2) == Status::kOk, "crater iv train");
+        CHECK_TRUE(iv.add_raw(X.data(), nullptr, n_a + n_b, 2) == Status::kOk, "crater iv add");
+
+        int32_t rem_h = 0, rem_i = 0;
+        CHECK_TRUE(hn.remove_ids(kill_a.data(), n_a, &rem_h) == Status::kOk && rem_h == n_a, "crater hn remove");
+        CHECK_TRUE(iv.remove_ids(kill_a.data(), n_a, &rem_i) == Status::kOk && rem_i == n_a, "crater iv remove");
+
+        // Query right inside deleted Cluster A with tiny ef=16 / nprobe=1: must STILL return 10 live Cluster-B hits!
+        int64_t h_ids[10], i_ids[10];
+        float h_sc[10], i_sc[10];
+        CHECK_TRUE(hn.search_raw(X.data(), 1, 10, 16, 20, nullptr, 0, 1, h_ids, h_sc) == Status::kOk, "crater hn search");
+        CHECK_TRUE(iv.search_raw(X.data(), 1, 10, 1, 0, 20, nullptr, 0, 1, i_ids, i_sc) == Status::kOk, "crater iv search");
+        for (int k = 0; k < 10; ++k) {
+            CHECK_TRUE(h_ids[k] >= n_a && h_ids[k] < n_a + n_b && std::isfinite(h_sc[k]),
+                       "[Edge-2] HNSW deleted-crater completeness guarantee");
+            CHECK_TRUE(i_ids[k] >= n_a && i_ids[k] < n_a + n_b && std::isfinite(i_sc[k]),
+                       "[Edge-2] IVF deleted-crater probe expansion guarantee");
+        }
+    }
+
+    // 3. [Edge-3], [Edge-4], [Edge-5]: NaN float sections, duplicate section tags, non-bijective csr_ids, self-loops & empty ntotal=0
+    {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> bad_signs(32, 1.0f);
+        bad_signs[7] = nan_v;
+        FlatIndex f_nan;
+        CHECK_TRUE(f_nan.init(32, Metric::kCosine, kFlagUseApl) == Status::kOk, "f_nan init");
+        CHECK_TRUE(f_nan.set_custom_signs(bad_signs.data(), nullptr) == Status::kErrInvalidArg, "[Edge-3] NaN custom signs rejected");
+        CHECK_TRUE(f_nan.set_apl_pole(bad_signs.data(), 32) == Status::kErrInvalidArg, "[Edge-3] NaN APL pole rejected");
+
+        // Empty ntotal == 0 save -> load & view_mmap -> search -> add_raw across Flat, IVF (untrained & trained-empty), HNSW
+        const char* p_ef = "/tmp/dot_sph_edge_empty_flt.svdb3";
+        const char* p_ei = "/tmp/dot_sph_edge_empty_ivf.svdb3";
+        const char* p_et = "/tmp/dot_sph_edge_train_ivf.svdb3";
+        const char* p_eh = "/tmp/dot_sph_edge_empty_hns.svdb3";
+        std::vector<float> X8(8 * 32, 0.25f);
+        for (int i = 0; i < 8; ++i) X8[static_cast<size_t>(i) * 32 + i] = 1.0f;
+
+        FlatIndex ef0, ef1, efm;
+        IvfIndex ei0, ei1, eim, et0, et1;
+        HnswIndex eh0, eh1, ehm;
+        CHECK_TRUE(ef0.init(32) == Status::kOk && ef0.save(p_ef) == Status::kOk, "empty flat save");
+        CHECK_TRUE(ei0.init(32, 4) == Status::kOk && ei0.save(p_ei) == Status::kOk, "empty ivf save");
+        CHECK_TRUE(et0.init(32, 4) == Status::kOk && et0.train_raw(X8.data(), 8, 4, 1) == Status::kOk && et0.save(p_et) == Status::kOk,
+                   "trained-empty ivf save");
+        CHECK_TRUE(eh0.init(32, 4, 16) == Status::kOk && eh0.save(p_eh) == Status::kOk, "empty hnsw save");
+
+        int64_t o_id = 99;
+        float o_sc = 0.0f;
+        CHECK_TRUE(efm.view_mmap(p_ef) == Status::kOk && efm.search_raw(X8.data(), 1, 1, 0, 0, nullptr, 0, 1, &o_id, &o_sc) == Status::kOk && o_id == -1,
+                   "empty flat mmap search");
+        CHECK_TRUE(eim.view_mmap(p_ei) == Status::kOk && eim.search_raw(X8.data(), 1, 1, 2, 0, 0, nullptr, 0, 1, &o_id, &o_sc) == Status::kOk && o_id == -1,
+                   "empty ivf mmap search");
+        CHECK_TRUE(ehm.view_mmap(p_eh) == Status::kOk && ehm.search_raw(X8.data(), 1, 1, 16, 0, nullptr, 0, 1, &o_id, &o_sc) == Status::kOk && o_id == -1,
+                   "empty hnsw mmap search");
+        CHECK_TRUE(ef1.load(p_ef) == Status::kOk && ef1.add_raw(X8.data(), nullptr, 8, 1) == Status::kOk && ef1.ntotal == 8, "empty flat load->add");
+        CHECK_TRUE(ei1.load(p_ei) == Status::kOk && ei1.add_raw(X8.data(), nullptr, 8, 1) == Status::kOk && ei1.total_vectors() == 8, "empty ivf load->add");
+        CHECK_TRUE(et1.load(p_et) == Status::kOk && et1.is_trained() && et1.add_raw(X8.data(), nullptr, 8, 1) == Status::kOk && et1.ntotal == 8,
+                   "trained-empty ivf load->add");
+        CHECK_TRUE(eh1.load(p_eh) == Status::kOk && eh1.add_raw(X8.data(), nullptr, 8, 1) == Status::kOk && eh1.count_reachable_layer0() == 8,
+                   "empty hnsw load->add");
+        std::remove(p_ef); std::remove(p_ei); std::remove(p_et); std::remove(p_eh);
+
+        // Crafted duplicate section tag, NaN mu_pole, duplicate csr_ids, and HNSW adj0 self-loop
+        const char* p_dup  = "/tmp/dot_sph_edge_dup_sec.svdb3";
+        const char* p_nanm = "/tmp/dot_sph_edge_nan_mu.svdb3";
+        const char* p_dupi = "/tmp/dot_sph_edge_dup_csrid.svdb3";
+        const char* p_loop = "/tmp/dot_sph_edge_self_loop.svdb3";
+
+        {
+            Svdb3Header hdr{};
+            std::memcpy(hdr.magic, "SVDB3HNS", 8);
+            hdr.raw_dim = 32; hdr.eff_dim = 32; hdr.ntotal = 0;
+            hdr.param1 = 4; hdr.param2 = 8; hdr.param3 = 16; hdr.param4 = -1; hdr.param5 = -1;
+            hdr.mips_norm_scale = 1.0f;
+            uint32_t s1 = 1u, s2 = 2u;
+            Svdb3Writer wr;
+            wr.add_section(kSecPlanSeed, &s1, sizeof(uint32_t), 1);
+            wr.add_section(kSecPlanSeed, &s2, sizeof(uint32_t), 1); // duplicate tag!
+            CHECK_TRUE(wr.write_atomic(p_dup, hdr) == Status::kOk, "write dup tag");
+            HnswIndex hd;
+            CHECK_TRUE(hd.load(p_dup) == Status::kErrCorrupt, "[Edge-4] duplicate SVDB3 section tag rejected");
+            std::remove(p_dup);
+        }
+        {
+            CHECK_TRUE(ef1.save(p_nanm) == Status::kOk, "save ef1");
+            const char kMagFlt[8] = {'S','V','D','B','3','F','L','T'};
+            Svdb3Reader rd;
+            CHECK_TRUE(rd.open(p_nanm, kMagFlt, true) == Status::kOk, "open ef1");
+            Svdb3Writer wr;
+            std::vector<float> bad_mu(32, nan_v);
+            for (const auto& s : rd.sections) {
+                if (s.tag == kSecMuPole) wr.add_vec(kSecMuPole, bad_mu);
+                else wr.add_section(s.tag, rd.mmap_region->data() + s.offset, s.elem_bytes, s.elem_count);
+            }
+            CHECK_TRUE(wr.write_atomic(p_nanm, rd.header) == Status::kOk, "write nan mu");
+            FlatIndex fn;
+            CHECK_TRUE(fn.load(p_nanm) == Status::kErrCorrupt && fn.view_mmap(p_nanm) == Status::kErrCorrupt,
+                       "[Edge-3] NaN kSecMuPole with valid CRC rejected");
+            std::remove(p_nanm);
+        }
+        {
+            CHECK_TRUE(et1.save(p_dupi) == Status::kOk, "save et1");
+            const char kMagIvf[8] = {'S','V','D','B','3','I','V','F'};
+            CHECK_TRUE(clone_svdb3_omitting_or_patching(p_dupi, kMagIvf, p_dupi, 0, kSecListIds, 1, 0) == Status::kOk, "patch dup csr_id");
+            // Ensure csr_ids[0] and csr_ids[1] duplicate csr_ids[0]
+            Svdb3Reader rd;
+            CHECK_TRUE(rd.open(p_dupi, kMagIvf, true) == Status::kOk, "rd dupi");
+            const Svdb3Section* sid = rd.find_section(kSecListIds);
+            int32_t first_id = *reinterpret_cast<const int32_t*>(rd.mmap_region->data() + sid->offset);
+            CHECK_TRUE(clone_svdb3_omitting_or_patching(p_dupi, kMagIvf, p_dupi, 0, kSecListIds, 1, first_id) == Status::kOk,
+                       "force csr_ids[1]==csr_ids[0]");
+            IvfIndex idup;
+            CHECK_TRUE(idup.load(p_dupi) == Status::kErrCorrupt && idup.view_mmap(p_dupi) == Status::kErrCorrupt,
+                       "[Edge-5] non-bijective duplicate csr_ids rejected");
+            std::remove(p_dupi);
+        }
+        {
+            CHECK_TRUE(eh1.save(p_loop) == Status::kOk, "save eh1");
+            const char kMagHns[8] = {'S','V','D','B','3','H','N','S'};
+            CHECK_TRUE(clone_svdb3_omitting_or_patching(p_loop, kMagHns, p_loop, 0, kSecAdj0, 0, 0) == Status::kOk,
+                       "patch adj0[0][0]=0 self-loop");
+            HnswIndex hloop;
+            CHECK_TRUE(hloop.load(p_loop) == Status::kErrCorrupt && hloop.view_mmap(p_loop) == Status::kErrCorrupt,
+                       "[Edge-5] HNSW Layer-0 self-loop rejected");
+            std::remove(p_loop);
+        }
+    }
+
+    // 4. [Edge-6] + Extreme Geometry Boundaries: ThreadPool 500 tasks, raw_dim=1, N=1 lifecycle, dirty allow_bits tail
+    {
+        std::atomic<int32_t> sum_tasks{0};
+        ThreadPool::instance().parallel_for(500, [&](int32_t t) {
+            sum_tasks.fetch_add(t + 1, std::memory_order_relaxed);
+        });
+        CHECK_TRUE(sum_tasks.load() == (500 * 501) / 2, "[Edge-6] ThreadPool parallel_for(500) dynamic work-stealing exact");
+
+        // raw_dim = 1 & N = 1 lifecycle + dirty allow_bits tail (ntotal = 5 with 0xFFFFFFFFFFFFFFFFULL)
+        const float x1d[5] = {1.0f, -1.0f, 0.5f, -0.5f, 0.9f};
+        FlatIndex f1;
+        HnswIndex h1;
+        CHECK_TRUE(f1.init(1, Metric::kCosine, kFlagUseApl) == Status::kOk, "1D flat init");
+        CHECK_TRUE(h1.init(1, 4, 16, Metric::kCosine, 0u) == Status::kOk, "1D hnsw init");
+        CHECK_TRUE(f1.add_raw(x1d, nullptr, 1, 1) == Status::kOk && h1.add_raw(x1d, nullptr, 1, 1) == Status::kOk, "N=1 add");
+
+        int64_t id0 = -1;
+        float sc0 = 0.0f;
+        CHECK_TRUE(h1.search_raw(x1d, 1, 1, 16, 0, nullptr, 0, 1, &id0, &sc0) == Status::kOk && id0 == 0, "N=1 hnsw search");
+        int64_t del0 = 0, dup_del[3] = {0, 0, 0};
+        int32_t n_rem = 0;
+        CHECK_TRUE(h1.remove_ids(dup_del, 3, &n_rem) == Status::kOk && n_rem == 1, "duplicate remove_ids counts 1");
+        CHECK_TRUE(h1.search_raw(x1d, 1, 1, 16, 0, nullptr, 0, 1, &id0, &sc0) == Status::kOk && id0 == -1,
+                   "tombstoned single enter_node returns -1");
+        // Append 4 more vectors with custom IDs after initial nullptr IDs (tests 0..old_n-1 backfill + bridging through deleted enter_node!)
+        const int64_t cids[4] = {-9000000000000LL, 202, 303, 9000000000000LL};
+        CHECK_TRUE(f1.add_raw(x1d + 1, cids, 4, 1) == Status::kOk && f1.remove_ids(&del0, 1) == Status::kOk, "f1 backfill custom ids");
+        CHECK_TRUE(h1.add_raw(x1d + 1, cids, 4, 1) == Status::kOk, "h1 add after deleted enter_node");
+
+        const uint64_t dirty_allow = ~0ULL; // bits 5..63 are 1 and must NEVER be visited out of bounds!
+        int64_t out5[5];
+        float sc5[5];
+        CHECK_TRUE(f1.search_raw(x1d, 1, 5, 0, 0, &dirty_allow, 1, 1, out5, sc5) == Status::kOk, "f1 dirty allow tail");
+        CHECK_TRUE(h1.search_raw(x1d, 1, 5, 16, 0, &dirty_allow, 1, 1, out5, sc5) == Status::kOk, "h1 dirty allow tail + deleted enter_node bridge");
+        CHECK_TRUE(out5[0] == 202 && out5[1] == 9000000000000LL && out5[3] != -1 && out5[4] == -1,
+                   "HNSW bridges through tombstoned enter_node 0 and returns exact 4 live custom IDs (S^0 tie-break)");
+    }
+
+    std::printf("  [PASS] Deep Node & Boundary Stress (Multi-batch MIPS 0..2e5, Deleted Crater, NaN/Dup/Loop SVDB3, 500-Task Pool, 1D/N=1)\n");
+}
+
+extern "C" {
+void* sph_ivf_create(int32_t dim, int32_t nlist, uint32_t flags);
+void  sph_ivf_destroy(void* handle);
+void* sph_hnsw_create(int32_t dim, int32_t M, int32_t ef_construction, uint32_t flags);
+void  sph_hnsw_destroy(void* handle);
+void  sph4_quantize_rotated_batch(
+    const float* y_rot, const float* r_eff_f32, const float* lut16_f32,
+    int32_t N, int32_t D, int32_t build_1bit, int32_t n_threads,
+    uint8_t* out_packed4, uint16_t* out_alpha4_fp16, float* out_alpha_unit_f32,
+    uint8_t* out_packed1, uint16_t* out_alpha1_fp16
+);
+}
+
+static void test_neon_deep_audit_regressions() {
+    uint64_t rng = 0x4E454F4E20261216ULL;
+
+    // 1. [Neon-1]: Legacy sph_ivf_create & sph_hnsw_create reject auto-aligned dims (8, 16, 11680) -> 0 heap OOB!
+    //              C99 ABI rejects invalid metric/sign_mode enums cleanly.
+    {
+        CHECK_TRUE(sph_ivf_create(8, 4, 0u) == nullptr, "[Neon-1] sph_ivf_create(8) rejected");
+        CHECK_TRUE(sph_ivf_create(16, 4, 0u) == nullptr, "[Neon-1] sph_ivf_create(16) rejected");
+        CHECK_TRUE(sph_ivf_create(11680, 4, 0u) == nullptr, "[Neon-1] sph_ivf_create(11680) pow2-fallback rejected");
+        CHECK_TRUE(sph_hnsw_create(24, 8, 32, 0u) == nullptr, "[Neon-1] sph_hnsw_create(24) rejected");
+        CHECK_TRUE(sph_hnsw_create(11680, 8, 32, 0u) == nullptr, "[Neon-1] sph_hnsw_create(11680) rejected");
+
+        void* ok_ivf = sph_ivf_create(1408, 4, kFlagUseApl | kFlagLocalApl);
+        void* ok_hns = sph_hnsw_create(32, 8, 32, kFlagUseApl);
+        CHECK_TRUE(ok_ivf != nullptr && ok_hns != nullptr, "[Neon-1] exact Paley dims accepted");
+        sph_ivf_destroy(ok_ivf);
+        sph_hnsw_destroy(ok_hns);
+
+        dot_sph_flat_t bad_fh = nullptr;
+        CHECK_TRUE(dot_sph_flat_create(32, 99u, 0u, 1u, DOT_SPH_SIGN_NONE, &bad_fh) == DOT_SPH_ERR_INVALID_ARG && !bad_fh,
+                   "[Neon-1] invalid metric enum rejected");
+        CHECK_TRUE(dot_sph_flat_create(32, DOT_SPH_METRIC_COSINE, 0u, 1u, 99u, &bad_fh) == DOT_SPH_ERR_INVALID_ARG && !bad_fh,
+                   "[Neon-1] invalid sign_mode enum rejected");
+
+        // NaN LUT entry rejected cleanly in sph4_quantize_rotated_batch
+        std::vector<float> y32(32, 0.1f), r1(1, 1.0f), bad_lut(16, 0.0f);
+        bad_lut[7] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> p4(16, 0xA5u);
+        std::vector<uint16_t> a4(1, 0xBEEFu);
+        sph4_quantize_rotated_batch(y32.data(), r1.data(), bad_lut.data(), 1, 32, 0, 1, p4.data(), a4.data(), nullptr, nullptr, nullptr);
+        CHECK_TRUE(p4[0] == 0xA5u && a4[0] == 0xBEEFu, "[Neon-1] NaN lut16 cleanly no-ops");
+    }
+
+    // 2. [Neon-2]: Legacy SVDBHNS2/SVDBIVF2 d=11680 rejected + empty mu_pole safe search_raw
+    {
+        auto write_legacy_hns2 = [](const char* path, int32_t d, int32_t nt, uint32_t fl) {
+            std::FILE* fp = std::fopen(path, "wb");
+            CHECK_TRUE(fp != nullptr, "open legacy hns2 tmp");
+            uint64_t h = kFnv1aOffsetBasis;
+            auto wr = [&](const void* p, size_t n) {
+                CHECK_TRUE(std::fwrite(p, 1, n, fp) == n, "fwrite");
+                h = fnv1a_update(h, p, n);
+            };
+            const char mag[8] = {'S','V','D','B','H','N','S','2'};
+            uint32_t end = 0x01020304u;
+            int32_t M = 4, M0 = 8, efc = 16, ep = (nt > 0 ? 0 : -1), ml = (nt > 0 ? 0 : -1);
+            wr(mag, 8); wr(&end, 4); wr(&d, 4); wr(&M, 4); wr(&M0, 4); wr(&efc, 4);
+            wr(&nt, 4); wr(&fl, 4); wr(&ep, 4); wr(&ml, 4);
+            if (nt > 0) {
+                std::vector<uint8_t> p4(static_cast<size_t>(nt) * (d >> 1), 0x77u);
+                std::vector<uint16_t> a4(static_cast<size_t>(nt), f32_to_fp16_bits(0.1f));
+                std::vector<uint16_t> b4(static_cast<size_t>(nt), f32_to_fp16_bits(0.5f));
+                std::vector<int32_t> lv(static_cast<size_t>(nt), 0);
+                std::vector<uint8_t> dg(static_cast<size_t>(nt), 0u);
+                std::vector<int32_t> ad(static_cast<size_t>(nt) * M0, -1);
+                wr(p4.data(), p4.size());
+                wr(a4.data(), a4.size() * sizeof(uint16_t));
+                if ((fl & kFlagUseApl) != 0u) wr(b4.data(), b4.size() * sizeof(uint16_t));
+                wr(lv.data(), lv.size() * sizeof(int32_t));
+                wr(dg.data(), dg.size());
+                wr(ad.data(), ad.size() * sizeof(int32_t));
+            }
+            CHECK_TRUE(std::fwrite(&h, sizeof(h), 1, fp) == 1, "write crc");
+            std::fclose(fp);
+        };
+
+        const char* p_bad_d = "/tmp/dot_sph_neon_hns2_11680.bin";
+        const char* p_apl0  = "/tmp/dot_sph_neon_hns2_apl.bin";
+        write_legacy_hns2(p_bad_d, 11680, 0, 0u);
+        HnswIndex hb;
+        CHECK_TRUE(hb.load(p_bad_d) == Status::kErrCorrupt && hb.plan.eff_dim == 0,
+                   "[Neon-2] legacy SVDBHNS2 d=11680 rejected and plan cleared");
+        std::remove(p_bad_d);
+
+        write_legacy_hns2(p_apl0, 32, 1, kFlagUseApl);
+        HnswIndex ha;
+        CHECK_TRUE(ha.load(p_apl0) == Status::kOk && ha.mu_pole.empty(), "[Neon-2] legacy SVDBHNS2 use_apl loads");
+        std::vector<float> q32(32, 0.25f);
+        int64_t oid = -1;
+        float osc = 0.0f;
+        CHECK_TRUE(ha.search_raw(q32.data(), 1, 1, 16, 0, nullptr, 0, 1, &oid, &osc) == Status::kOk && oid == 0,
+                   "[Neon-2] search_raw safe when legacy use_apl has empty mu_pole");
+        std::remove(p_apl0);
+    }
+
+    // 3. [Neon-3] & [Neon-4]: IvfIndex train/custom_signs guards & legacy E8>=240 / null-buffer guards
+    {
+        const int32_t N = 40, D = 32;
+        std::vector<float> X(static_cast<size_t>(N) * D);
+        for (float& v : X) v = rand_normal_approx(rng);
+
+        IvfIndex ivf;
+        CHECK_TRUE(ivf.init(D, 4, Metric::kCosine, kFlagUseApl | kFlagLocalApl | kFlagHasFp16) == Status::kOk, "ivf init");
+        CHECK_TRUE(ivf.train_raw(X.data(), N, 4, 2) == Status::kOk, "initial train ok");
+        std::vector<float> sf(D, 1.0f);
+        CHECK_TRUE(ivf.set_custom_signs(sf.data()) == Status::kErrInvalidArg,
+                   "[Neon-3] set_custom_signs rejected after train()");
+        CHECK_TRUE(ivf.add_raw(X.data(), nullptr, N, 2) == Status::kOk && ivf.ntotal == N, "ivf add ok");
+        CHECK_TRUE(ivf.train_raw(X.data(), N, 4, 2) == Status::kErrInvalidArg && ivf.ntotal == N,
+                   "[Neon-3] train_raw rejected after add_raw (lists preserved!)");
+
+        // Legacy add_rotated_local_apl with null raw_fp16 when has_fp16() must not desync
+        std::vector<float> sc(4, 1.0f);
+        ivf.add_rotated_local_apl(X.data(), sc.data(), nullptr, 4, 1);
+        CHECK_TRUE(ivf.ntotal == N, "[Neon-4] add_rotated_local_apl rejects missing raw_fp16");
+
+        // Legacy Global-APL IVF add_rotated_global rejects E8 code >= 240 and missing optional buffers
+        IvfIndex ivf_g;
+        CHECK_TRUE(ivf_g.init(D, 2, Metric::kCosine, kFlagUseApl | kFlagHasE8) == Status::kOk, "ivf_g init");
+        CHECK_TRUE(ivf_g.train_raw(X.data(), N, 4, 1) == Status::kOk, "ivf_g train");
+        std::vector<uint8_t> p4(4 * 16, 0u), bad_e8(4 * 4, 250u);
+        std::vector<uint16_t> a4(4, 0u), b4(4, 0u), ae8(4, 0u);
+        ivf_g.add_rotated_global(X.data(), p4.data(), a4.data(), b4.data(), nullptr, nullptr, nullptr, nullptr, nullptr, 4, 1);
+        CHECK_TRUE(ivf_g.ntotal == 0, "[Neon-4] add_rotated_global rejects null e8 when has_e8()");
+        ivf_g.add_rotated_global(X.data(), p4.data(), a4.data(), b4.data(), nullptr, nullptr, bad_e8.data(), ae8.data(), nullptr, 4, 1);
+        CHECK_TRUE(ivf_g.ntotal == 0, "[Neon-4] add_rotated_global rejects e8_code >= 240");
+
+        // Legacy HnswIndex::add_batch_encoded rejects e8_code >= 240
+        HnswIndex he;
+        CHECK_TRUE(he.init(D, 4, 16, Metric::kCosine, kFlagUseApl | kFlagHasE8) == Status::kOk, "he init");
+        he.add_batch_encoded(p4.data(), a4.data(), b4.data(), bad_e8.data(), ae8.data(), nullptr, 4, 1u, 1);
+        CHECK_TRUE(he.ntotal == 0, "[Neon-4] HnswIndex::add_batch_encoded rejects e8_code >= 240");
+    }
+
+    // 4. [Neon-5]: HNSW upper-layer self-loop & target-level validation + kSecPinned0 mmap parity + VisitedTagTable wraparound
+    {
+        const int32_t N = 120, D = 32;
+        std::vector<float> X(static_cast<size_t>(N) * D);
+        for (float& v : X) v = rand_normal_approx(rng);
+        HnswIndex h;
+        CHECK_TRUE(h.init(D, 4, 24, Metric::kCosine, kFlagUseApl, 123u) == Status::kOk, "h init");
+        CHECK_TRUE(h.add_raw(X.data(), nullptr, N, 2) == Status::kOk && h.max_level >= 1, "h built with upper layer");
+
+        const char* p_orig = "/tmp/dot_sph_neon_hns_orig.svdbhnsw";
+        const char* p_uloop = "/tmp/dot_sph_neon_hns_uloop.svdbhnsw";
+        const char* p_badp0 = "/tmp/dot_sph_neon_hns_badp0.svdbhnsw";
+        CHECK_TRUE(h.save(p_orig) == Status::kOk, "save orig");
+
+        // Find first node u with an upper-layer edge and patch that edge to self-loop u!
+        const char kMagHns[8] = {'S','V','D','B','3','H','N','S'};
+        Svdb3Reader rd;
+        CHECK_TRUE(rd.open(p_orig, kMagHns, true) == Status::kOk, "open orig");
+        const Svdb3Section* suoff = rd.find_section(kSecUpperOffsets);
+        const Svdb3Section* suflt = rd.find_section(kSecUpperFlat);
+        CHECK_TRUE(suoff != nullptr && suflt != nullptr && suflt->elem_count > 0, "has upper edges");
+        const int32_t* nbase = reinterpret_cast<const int32_t*>(rd.mmap_region->data() + suoff->offset);
+        const int32_t* loff  = nbase + (N + 1);
+        int32_t patch_u = -1, patch_edge_idx = -1;
+        for (int32_t u = 0; u < N && patch_edge_idx < 0; ++u) {
+            if (nbase[u + 1] > nbase[u]) {
+                int32_t e0 = loff[nbase[u]];
+                int32_t e1 = loff[nbase[u] + 1];
+                if (e1 > e0) { patch_u = u; patch_edge_idx = e0; }
+            }
+        }
+        CHECK_TRUE(patch_u >= 0 && patch_edge_idx >= 0, "found upper edge to corrupt");
+        CHECK_TRUE(clone_svdb3_omitting_or_patching(p_orig, kMagHns, p_uloop, 0, kSecUpperFlat,
+                                                    static_cast<size_t>(patch_edge_idx), patch_u) == Status::kOk,
+                   "patch upper self-loop");
+        HnswIndex hu;
+        CHECK_TRUE(hu.load(p_uloop) == Status::kErrCorrupt && hu.view_mmap(p_uloop) == Status::kErrCorrupt,
+                   "[Neon-5] upper-layer self-loop rejected in both load and view_mmap");
+
+        // Patch kSecPinned0[0] = 255 (> deg0[0]): both load() AND view_mmap() must reject!
+        {
+            Svdb3Writer wr;
+            std::vector<uint8_t> bad_p0(static_cast<size_t>(N), 0u);
+            bad_p0[0] = 255u;
+            for (const auto& s : rd.sections) {
+                if (s.tag == kSecPinned0) wr.add_vec(kSecPinned0, bad_p0);
+                else wr.add_section(s.tag, rd.mmap_region->data() + s.offset, s.elem_bytes, s.elem_count);
+            }
+            CHECK_TRUE(wr.write_atomic(p_badp0, rd.header) == Status::kOk, "write bad pinned0");
+            HnswIndex hp;
+            CHECK_TRUE(hp.load(p_badp0) == Status::kErrCorrupt && hp.view_mmap(p_badp0) == Status::kErrCorrupt,
+                       "[Neon-5] malformed kSecPinned0 rejected identically in load() and view_mmap()");
+        }
+        std::remove(p_orig);
+        std::remove(p_uloop);
+        std::remove(p_badp0);
+
+        // VisitedTagTable uint32_t wraparound across 0xFFFFFFFF -> 0 -> 1
+        VisitedTagTable vis;
+        vis.prepare(64);
+        vis.cur = 0xFFFFFFFEu;
+        for (int step = 0; step < 5; ++step) {
+            vis.prepare(64);
+            CHECK_TRUE(!vis.is_visited(7), "fresh tag after wraparound");
+            vis.mark(7);
+            CHECK_TRUE(vis.is_visited(7), "marked node is visited");
+            CHECK_TRUE(!vis.is_visited(8), "unmarked node stays unvisited");
+        }
+    }
+
+    std::printf("  [PASS] Neon Deep Audit Regressions (Legacy auto-align, SVDBHNS2, IVF train/signs, E8>=240, Upper-Loop/Pinned0, VisitedTag wrap)\n");
+}
+
+static void test_c7_rerank_boundary_and_metadata_abi() {
+    const int32_t N = 256, D = 128, top_k = 16;
+    std::vector<float> X(static_cast<size_t>(N) * D);
+    uint64_t st = 0x20261216C7ULL;
+    for (auto& v : X) {
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        v = static_cast<float>(static_cast<int32_t>(st & 0xFFFF) - 32768) / 32768.0f;
+    }
+    for (int32_t i = 0; i < N; ++i) {
+        float n2 = 0.0f;
+        for (int32_t j = 0; j < D; ++j) n2 += X[static_cast<size_t>(i) * D + j] * X[static_cast<size_t>(i) * D + j];
+        float inv = 1.0f / std::sqrt(std::max(n2, 1e-12f));
+        for (int32_t j = 0; j < D; ++j) X[static_cast<size_t>(i) * D + j] *= inv;
+    }
+    auto scores_differ = [](const std::vector<float>& a, const std::vector<float>& b) -> bool {
+        if (a.size() != b.size()) return true;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::fabs(a[i] - b[i]) > 1e-5f) return true;
+        }
+        return false;
+    };
+
+    // 1. FlatIndex: rerank_k == top_k and 0 < rerank_k < top_k must activate E8 rerank (single & 2v x 4q batch)
+    {
+        FlatIndex flt;
+        CHECK_TRUE(flt.init(D, Metric::kCosine, kFlagUseApl | kFlagHasE8, 42u, SignMode::kNone) == Status::kOk, "flat init");
+        CHECK_TRUE(flt.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "flat add");
+        std::vector<int64_t> i0(top_k), ieq(top_k), ilt(top_k);
+        std::vector<float> s0(top_k), seq(top_k), slt(top_k);
+        CHECK_TRUE(flt.search_raw(X.data(), 1, top_k, 0, 0, nullptr, 0, 1, i0.data(), s0.data()) == Status::kOk, "flat rr=0");
+        CHECK_TRUE(flt.search_raw(X.data(), 1, top_k, 0, top_k, nullptr, 0, 1, ieq.data(), seq.data()) == Status::kOk, "flat rr==top_k");
+        CHECK_TRUE(flt.search_raw(X.data(), 1, top_k, 0, top_k / 2, nullptr, 0, 1, ilt.data(), slt.data()) == Status::kOk, "flat 0<rr<top_k");
+        CHECK_TRUE(scores_differ(s0, seq), "Flat single: rerank_k == top_k must activate E8 rerank");
+        CHECK_TRUE(!scores_differ(seq, slt), "Flat single: 0 < rerank_k <= top_k must use pool_k == top_k");
+
+        const int32_t nq = 8;
+        std::vector<int64_t> bi0(nq * top_k), bieq(nq * top_k);
+        std::vector<float> bs0(nq * top_k), bseq(nq * top_k);
+        CHECK_TRUE(flt.search_raw(X.data(), nq, top_k, 0, 0, nullptr, 0, 2, bi0.data(), bs0.data()) == Status::kOk, "flat batch rr=0");
+        CHECK_TRUE(flt.search_raw(X.data(), nq, top_k, 0, top_k, nullptr, 0, 2, bieq.data(), bseq.data()) == Status::kOk, "flat batch rr==top_k");
+        CHECK_TRUE(scores_differ(bs0, bseq), "Flat 2v x 4q batch: rerank_k == top_k must activate E8 rerank");
+    }
+
+    // 2. IvfIndex: Query-Major (nq=1) and List-Major (nq=8) must activate E8 rerank when rerank_k == top_k
+    {
+        IvfIndex ivf;
+        CHECK_TRUE(ivf.init(D, 8, Metric::kCosine, kFlagUseApl | kFlagLocalApl | kFlagHasE8, 42u, SignMode::kNone) == Status::kOk, "ivf init");
+        CHECK_TRUE(ivf.train_raw(X.data(), N, 6, 2) == Status::kOk, "ivf train");
+        CHECK_TRUE(ivf.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "ivf add");
+        std::vector<int64_t> i0(top_k), ieq(top_k);
+        std::vector<float> s0(top_k), seq(top_k);
+        CHECK_TRUE(ivf.search_raw(X.data(), 1, top_k, 8, 0, 0, nullptr, 0, 1, i0.data(), s0.data()) == Status::kOk, "ivf qm rr=0");
+        CHECK_TRUE(ivf.search_raw(X.data(), 1, top_k, 8, 0, top_k, nullptr, 0, 1, ieq.data(), seq.data()) == Status::kOk, "ivf qm rr==top_k");
+        CHECK_TRUE(scores_differ(s0, seq), "IVF Query-Major: rerank_k == top_k must activate E8 rerank");
+
+        const int32_t nq = 8;
+        std::vector<int64_t> bi0(nq * top_k), bieq(nq * top_k);
+        std::vector<float> bs0(nq * top_k), bseq(nq * top_k);
+        CHECK_TRUE(ivf.search_raw(X.data(), nq, top_k, 8, 0, 0, nullptr, 0, 2, bi0.data(), bs0.data()) == Status::kOk, "ivf lm rr=0");
+        CHECK_TRUE(ivf.search_raw(X.data(), nq, top_k, 8, 0, top_k, nullptr, 0, 2, bieq.data(), bseq.data()) == Status::kOk, "ivf lm rr==top_k");
+        CHECK_TRUE(scores_differ(bs0, bseq), "IVF List-Major: rerank_k == top_k must activate E8 rerank");
+    }
+
+    // 3. HnswIndex: rerank_k == top_k must activate E8 rerank
+    {
+        HnswIndex hnsw;
+        CHECK_TRUE(hnsw.init(D, 8, 48, Metric::kCosine, kFlagUseApl | kFlagHasE8, 42u, SignMode::kNone) == Status::kOk, "hnsw init");
+        CHECK_TRUE(hnsw.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "hnsw add");
+        std::vector<int64_t> i0(top_k), ieq(top_k);
+        std::vector<float> s0(top_k), seq(top_k);
+        CHECK_TRUE(hnsw.search_raw(X.data(), 1, top_k, 48, 0, nullptr, 0, 1, i0.data(), s0.data()) == Status::kOk, "hnsw rr=0");
+        CHECK_TRUE(hnsw.search_raw(X.data(), 1, top_k, 48, top_k, nullptr, 0, 1, ieq.data(), seq.data()) == Status::kOk, "hnsw rr==top_k");
+        CHECK_TRUE(scores_differ(s0, seq), "HNSW: rerank_k == top_k must activate E8 rerank");
+    }
+
+    // 4. C99 ABI seed & sign_mode round-trip across save -> load & view_mmap (Flat, IVF, HNSW)
+    {
+        auto make_temp_path = [](const char* suffix) -> std::string {
+#if defined(_WIN32)
+            const uint64_t pid = static_cast<uint64_t>(::GetCurrentProcessId());
+#else
+            const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+            return "/tmp/dot_sph_" + std::to_string(pid) + "_" + suffix;
+        };
+        const std::string p_flt = make_temp_path("c7_meta_flt.svdbflt");
+        const std::string p_ivf = make_temp_path("c7_meta_ivf.svdbivf");
+        const std::string p_hns = make_temp_path("c7_meta_hns.svdbhnsw");
+        dot_sph_flat_t hf = nullptr, hfl = nullptr, hfm = nullptr;
+        CHECK_TRUE(dot_sph_flat_create(D, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 42u, DOT_SPH_SIGN_NONE, &hf) == DOT_SPH_OK, "c99 flat create");
+        CHECK_TRUE(dot_sph_flat_add(hf, X.data(), nullptr, 32, 1) == DOT_SPH_OK, "c99 flat add");
+        CHECK_TRUE(dot_sph_flat_seed(hf) == 42u && dot_sph_flat_sign_mode(hf) == DOT_SPH_SIGN_NONE, "c99 flat getters");
+        CHECK_TRUE(dot_sph_flat_save(hf, p_flt.c_str()) == DOT_SPH_OK, "c99 flat save");
+        CHECK_TRUE(dot_sph_flat_load(p_flt.c_str(), &hfl) == DOT_SPH_OK, "c99 flat load");
+        CHECK_TRUE(dot_sph_flat_view_mmap(p_flt.c_str(), 1, &hfm) == DOT_SPH_OK, "c99 flat mmap");
+        CHECK_TRUE(dot_sph_flat_seed(hfl) == 42u && dot_sph_flat_sign_mode(hfl) == DOT_SPH_SIGN_NONE, "c99 flat load seed/sign");
+        CHECK_TRUE(dot_sph_flat_seed(hfm) == 42u && dot_sph_flat_sign_mode(hfm) == DOT_SPH_SIGN_NONE, "c99 flat mmap seed/sign");
+        dot_sph_flat_destroy(hf); dot_sph_flat_destroy(hfl); dot_sph_flat_destroy(hfm);
+
+        dot_sph_ivf_t hi = nullptr, hil = nullptr, him = nullptr;
+        CHECK_TRUE(dot_sph_ivf_create(D, 4, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL | DOT_SPH_FLAG_LOCAL_APL, 777u, DOT_SPH_SIGN_NONE, &hi) == DOT_SPH_OK, "c99 ivf create");
+        CHECK_TRUE(dot_sph_ivf_train(hi, X.data(), 64, 4, 1) == DOT_SPH_OK, "c99 ivf train");
+        CHECK_TRUE(dot_sph_ivf_add(hi, X.data(), nullptr, 64, 1) == DOT_SPH_OK, "c99 ivf add");
+        CHECK_TRUE(dot_sph_ivf_save(hi, p_ivf.c_str()) == DOT_SPH_OK, "c99 ivf save");
+        CHECK_TRUE(dot_sph_ivf_load(p_ivf.c_str(), &hil) == DOT_SPH_OK, "c99 ivf load");
+        CHECK_TRUE(dot_sph_ivf_view_mmap(p_ivf.c_str(), 1, &him) == DOT_SPH_OK, "c99 ivf mmap");
+        CHECK_TRUE(dot_sph_ivf_seed(hil) == 777u && dot_sph_ivf_sign_mode(hil) == DOT_SPH_SIGN_NONE, "c99 ivf load seed/sign");
+        CHECK_TRUE(dot_sph_ivf_seed(him) == 777u && dot_sph_ivf_sign_mode(him) == DOT_SPH_SIGN_NONE, "c99 ivf mmap seed/sign");
+        dot_sph_ivf_destroy(hi); dot_sph_ivf_destroy(hil); dot_sph_ivf_destroy(him);
+
+        dot_sph_hnsw_t hh = nullptr, hhl = nullptr, hhm = nullptr;
+        CHECK_TRUE(dot_sph_hnsw_create(D, 8, 32, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 999u, DOT_SPH_SIGN_NONE, &hh) == DOT_SPH_OK, "c99 hnsw create");
+        CHECK_TRUE(dot_sph_hnsw_add(hh, X.data(), nullptr, 48, 1) == DOT_SPH_OK, "c99 hnsw add");
+        CHECK_TRUE(dot_sph_hnsw_save(hh, p_hns.c_str()) == DOT_SPH_OK, "c99 hnsw save");
+        CHECK_TRUE(dot_sph_hnsw_load(p_hns.c_str(), &hhl) == DOT_SPH_OK, "c99 hnsw load");
+        CHECK_TRUE(dot_sph_hnsw_view_mmap(p_hns.c_str(), 1, &hhm) == DOT_SPH_OK, "c99 hnsw mmap");
+        CHECK_TRUE(dot_sph_hnsw_seed(hhl) == 999u && dot_sph_hnsw_sign_mode(hhl) == DOT_SPH_SIGN_NONE, "c99 hnsw load seed/sign");
+        CHECK_TRUE(dot_sph_hnsw_seed(hhm) == 999u && dot_sph_hnsw_sign_mode(hhm) == DOT_SPH_SIGN_NONE, "c99 hnsw mmap seed/sign");
+        dot_sph_hnsw_destroy(hh); dot_sph_hnsw_destroy(hhl); dot_sph_hnsw_destroy(hhm);
+
+        std::remove(p_flt.c_str()); std::remove(p_ivf.c_str()); std::remove(p_hns.c_str());
+    }
+
+    std::printf("  [PASS] C7 Rerank Boundary (rerank_k == top_k across Flat/IVF-QM/IVF-LM/HNSW) & C99 Seed/SignMode ABI\n");
+}
+#endif
+
+int main() {
+    std::printf("=== DOT Spherical VecDB C++17 Core & Sanitizer Gate (%s) ===\n", active_backend_name());
+    test_paley_256_and_non_mult32();
+    test_simd_bit_exact_parity();
+    test_bitset_and_nested_pool();
+    test_codec_e8_and_mips_extreme_scales();
+    test_svdb3_mmap_crc_and_oom_guard();
+#if defined(SPH_TEST_STAGE2)
+    test_flat_engine_complete();
+    test_ivf_engine_complete();
+    test_hnsw_engine_and_prop2b_reachability();
+    test_16_thread_concurrent_rw_torture();
+    test_redteam_audit_regressions();
+    test_deep_boundary_and_edge_effects();
+    test_neon_deep_audit_regressions();
+    test_c7_rerank_boundary_and_metadata_abi();
+    std::printf("=== ALL STAGE 1 + STAGE 2 C++17 ENGINE & CONCURRENCY GATES PASSED 100%% ===\n");
+#else
+    std::printf("=== ALL STAGE 1 C++17 GATES PASSED 100%% ===\n");
+#endif
+    return 0;
+}

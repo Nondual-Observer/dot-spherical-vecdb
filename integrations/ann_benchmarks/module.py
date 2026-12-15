@@ -81,31 +81,15 @@ class DotSphericalVecDB(BaseANN):
         self._prep_buf: Any = None
         self._batch_res: np.ndarray = np.empty((0, 0), dtype=np.int32)
 
-    def _pad_if_needed(self, X: np.ndarray) -> np.ndarray:
-        Xf = np.ascontiguousarray(X, dtype=np.float32)
-        if Xf.ndim == 1:
-            if self._eff_dim == self._raw_dim:
-                return Xf
-            out = np.zeros(self._eff_dim, dtype=np.float32)
-            out[: self._raw_dim] = Xf
-            return out
-        if self._eff_dim == self._raw_dim:
-            return Xf
-        out = np.zeros((Xf.shape[0], self._eff_dim), dtype=np.float32)
-        out[:, : self._raw_dim] = Xf
-        return out
-
     def fit(self, X: np.ndarray) -> None:
         Xf = np.ascontiguousarray(X, dtype=np.float32)
         if Xf.ndim != 2 or Xf.shape[0] == 0 or Xf.shape[1] <= 0:
             raise ValueError(f"Expected non-empty 2D array in fit(), got shape {Xf.shape}")
         self._raw_dim = int(Xf.shape[1])
-        self._eff_dim = _align_dim32(self._raw_dim)
-        Xp = self._pad_if_needed(Xf)
 
         if self.mode == "hnsw":
             self._index = SphericalHNSWIndex(
-                dim=self._eff_dim,
+                dim=self._raw_dim,
                 M=self.M,
                 ef_construction=self.ef_construction,
                 metric=self._metric,
@@ -113,11 +97,11 @@ class DotSphericalVecDB(BaseANN):
                 build_e8_residual=self.e8_residual,
                 build_fp16_rerank=self.fp16_rerank,
             )
-            self._index.add(Xp, n_threads=self.n_threads)
+            self._index.add(Xf, n_threads=self.n_threads)
         elif self.mode == "ivf":
-            c_eff = min(self.nlist, max(1, Xp.shape[0] // 16))
+            c_eff = min(self.nlist, max(1, Xf.shape[0] // 16))
             self._index = SphericalIVFIndex(
-                dim=self._eff_dim,
+                dim=self._raw_dim,
                 nlist=c_eff,
                 metric=self._metric,
                 use_apl=self.use_apl,
@@ -125,9 +109,10 @@ class DotSphericalVecDB(BaseANN):
                 build_e8_residual=self.e8_residual,
                 build_fp16_rerank=self.fp16_rerank,
             )
-            self._index.add(Xp, n_threads=self.n_threads)
+            self._index.add(Xf, n_threads=self.n_threads)
         else:
             raise ValueError(f"Unknown mode={self.mode!r}; expected 'hnsw' or 'ivf'")
+        self._eff_dim = self._index.eff_dim
         self._prep_buf = self._index.new_prepared_buffer(top_k=100)
 
     def set_query_arguments(self, query_param: Any, rerank_k: Optional[int] = None) -> None:
@@ -166,7 +151,7 @@ class DotSphericalVecDB(BaseANN):
     def batch_query(self, X: np.ndarray, n: int) -> None:
         if self._index is None:
             raise RuntimeError("DotSphericalVecDB.batch_query() called before fit()")
-        Qp = self._pad_if_needed(X)
+        Qp = np.ascontiguousarray(X, dtype=np.float32)
         if self.mode == "hnsw":
             self._batch_res, _ = self._index.search_batch(
                 Qp, top_k=n, ef_search=self._query_param, rerank_k=self.rerank_k, n_threads=self.n_threads

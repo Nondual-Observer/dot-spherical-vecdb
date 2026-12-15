@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -22,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from pathlib import Path
 import sys as _sys
@@ -31,7 +31,6 @@ if str(_REPO_ROOT) not in _sys.path:
 
 import numpy as np
 import pyarrow.parquet as pq
-import torch
 from huggingface_hub import HfApi, hf_hub_download
 
 from paley_core import factorize_paley2, paley2_transform
@@ -139,7 +138,6 @@ def run_dim_vs_pow2(name: str, X_all: np.ndarray, n_q: int = 1000) -> dict:
     t0 = time.perf_counter()
     idx_ours = SphericalIndex(dim=D, metric="cosine", use_sign_flip=True)
     idx_ours.add(DB)
-    idx_ours._consolidate()
     t_build = time.perf_counter() - t0
     pred_ours, _ = idx_ours.search_batch(Q, top_k=100, n_threads=8)
     rec_ours = recall_metrics(gt, pred_ours)
@@ -153,7 +151,6 @@ def run_dim_vs_pow2(name: str, X_all: np.ndarray, n_q: int = 1000) -> dict:
     Q_pad[:, :D] = Q
     idx_pad = SphericalIndex(dim=D_pad, metric="cosine", use_sign_flip=True)
     idx_pad.add(DB_pad)
-    idx_pad._consolidate()
     pred_pad, _ = idx_pad.search_batch(Q_pad, top_k=100, n_threads=8)
     rec_pad = recall_metrics(gt, pred_pad)
     lat_pad = measure_latency_ms(lambda q: idx_pad.search(q, 10, 8), Q_pad, reps=35)
@@ -165,7 +162,8 @@ def run_dim_vs_pow2(name: str, X_all: np.ndarray, n_q: int = 1000) -> dict:
     speedup_vs_pad = lat_pad["median_ms"] / max(lat_ours["median_ms"], 1e-6)
     speedup_vs_fp32 = lat_fp32["median_ms"] / max(lat_ours["median_ms"], 1e-6)
 
-    assert idx_ours.ram_bytes_4bit == N * (D // 2 + 2), "Exact physical RAM mismatch!"
+    if idx_ours.ram_bytes_4bit != N * (D // 2 + 2):
+        raise RuntimeError(f"Exact physical RAM mismatch: {idx_ours.ram_bytes_4bit} != {N * (D // 2 + 2)}")
 
     print(
         f"  [{name:22s}] D={D:4d} (H_{m_core}xH_{p_pow2}) vs pad {D_pad:4d} | "
@@ -233,7 +231,6 @@ def main() -> None:
     print("\n=== EXP 2: TWO-STAGE CASCADE (1-BIT POPCOUNT SHORTLIST -> 4-BIT ZERO-UNPACK RERANK) ===", flush=True)
     idx_c = SphericalIndex(dim=D, metric="cosine", use_sign_flip=True, build_1bit=True)
     idx_c.add(DB)
-    idx_c._consolidate()
     exp2 = {"n_99k": [], "n_1m": []}
 
     for M in (500, 1000, 2000):
@@ -255,11 +252,11 @@ def main() -> None:
 
     # 1,000,000-vector cascade latency test
     idx_1m = SphericalIndex(dim=D, metric="cosine", use_sign_flip=True, build_1bit=True)
-    idx_1m.packed4 = np.ascontiguousarray(np.concatenate([idx_c.packed4] * 10 + [idx_c.packed4[:10000]], axis=0))
-    idx_1m.alpha4 = np.ascontiguousarray(np.concatenate([idx_c.alpha4] * 10 + [idx_c.alpha4[:10000]], axis=0))
-    idx_1m.packed1 = np.ascontiguousarray(np.concatenate([idx_c.packed1] * 10 + [idx_c.packed1[:10000]], axis=0))
-    idx_1m.alpha1 = np.ascontiguousarray(np.concatenate([idx_c.alpha1] * 10 + [idx_c.alpha1[:10000]], axis=0))
-    assert idx_1m.ram_bytes_4bit == 1_000_000 * (D // 2 + 2)
+    for _ in range(10):
+        idx_1m.add(DB, n_threads=8)
+    idx_1m.add(DB[:10000], n_threads=8)
+    if idx_1m.ram_bytes_4bit != 1_000_000 * (D // 2 + 2):
+        raise RuntimeError(f"1M RAM mismatch: {idx_1m.ram_bytes_4bit}")
     lat_1m_4bit = measure_latency_ms(lambda q: idx_1m.search(q, 10, 8), Q, reps=20)
     exp2["n_1m_full_sph4_8t"] = lat_1m_4bit
     exp2["n_1m_ram_mib"] = {
@@ -280,12 +277,10 @@ def main() -> None:
     idx_stream = SphericalIndex(dim=D, metric="cosine", use_sign_flip=True)
     t0 = time.perf_counter()
     idx_stream.add(DB[:50_000])
-    idx_stream._consolidate()
     t_part1 = time.perf_counter() - t0
 
     t0 = time.perf_counter()
     idx_stream.add(DB[50_000:])
-    idx_stream._consolidate()
     t_part2 = time.perf_counter() - t0
 
     bitwise_identical = bool(
@@ -328,11 +323,11 @@ def main() -> None:
 
     idx_mips = SphericalIndex(dim=D, metric="mips", use_sign_flip=True)
     idx_mips.add(DB_mips)
-    idx_mips._consolidate()
     pred_mips, _ = idx_mips.search_batch(Q_mips, top_k=100, n_threads=8)
     rec_mips = recall_metrics(gt_mips, pred_mips)
     lat_mips = measure_latency_ms(lambda q: idx_mips.search(q, 10, 8), Q_mips, reps=35)
-    assert idx_mips.ram_bytes_4bit == N * (D // 2 + 2)
+    if idx_mips.ram_bytes_4bit != N * (D // 2 + 2):
+        raise RuntimeError(f"MIPS RAM mismatch: {idx_mips.ram_bytes_4bit}")
     exp4 = {
         "norm_range_db": [0.25, 4.0],
         "norm_range_q": [0.5, 2.0],

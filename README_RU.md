@@ -104,7 +104,7 @@ ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 ## Состав репозитория
 
 - `paley_core.py`: самообратные матрицы Пэли II ($\mathbb{F}_5, \mathbb{F}_9, \mathbb{F}_{25}$), двухблочное ортогональное разложение и кодовая книга корней $E_8$-240.
-- `sph_vecdb_neon.cpp` и `sph_index_ext.hpp`: автономные C++17 SIMD-ядра, пул потоков, `SphIvfIndex` и `SphHnswIndex`.
+- `include/dot_sph/` и `src/c_api.cpp`: модульные заголовочные файлы движка (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`) и стабильный интерфейс (`c_api.h`).
 - `spherical_index.py` и `benchmark_cli.py`: программный интерфейс для прямого, IVF и HNSW индексов и CLI-утилита.
 - `integrations/`: готовые адаптеры и контейнеры для VIBE, VectorDBBench, ann-benchmarks и SISAP Indexing Challenge.
 - `cards/`, `benchmarks/`, `docs/` и `tests/`: двуязычные канонические графики, JSON-сертификаты замеров, [Техническая записка](docs/TECHNICAL_NOTE_RU.md) и набор тестов.

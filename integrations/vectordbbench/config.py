@@ -1,9 +1,44 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from enum import Enum
+from pathlib import Path
 from typing import Any, ClassVar
 
-from pydantic import BaseModel
+try:
+    from pydantic import BaseModel
+except ImportError:
+    class BaseModel:  # type: ignore[no-redef]
+        """Lightweight fallback when optional `pydantic` is not installed."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            defaults: dict[str, Any] = {}
+            for base in reversed(type(self).__mro__):
+                for k, v in base.__dict__.items():
+                    if k.startswith("_") or callable(v) or isinstance(v, (classmethod, staticmethod, property)):
+                        continue
+                    defaults[k] = v
+            for k, v in defaults.items():
+                setattr(self, k, kwargs.pop(k, v))
+            if kwargs:
+                bad = ", ".join(sorted(kwargs))
+                msg = f"{type(self).__name__} got unexpected field(s): {bad}"
+                raise TypeError(msg)
+
+        def model_dump(self) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for base in reversed(type(self).__mro__):
+                for k, v in base.__dict__.items():
+                    if k.startswith("_") or callable(v) or isinstance(v, (classmethod, staticmethod, property)):
+                        continue
+                    out[k] = getattr(self, k)
+            return out
+
+
+def _default_vdbb_dir() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
+    return str(Path(tempfile.gettempdir()) / f"dot_spherical_vdbb_store_{uid}")
 
 try:
     from vectordb_bench.backend.clients.api import (  # type: ignore
@@ -13,15 +48,19 @@ try:
         MetricType,
     )
 except ImportError:
-    from enum import StrEnum
+    class _CompatStrEnum(str, Enum):
+        """Python 3.9/3.10-compatible StrEnum fallback."""
 
-    class MetricType(StrEnum):
+        def __str__(self) -> str:
+            return str(self.value)
+
+    class MetricType(_CompatStrEnum):
         L2 = "L2"
         COSINE = "COSINE"
         IP = "IP"
         DP = "DP"
 
-    class IndexType(StrEnum):
+    class IndexType(_CompatStrEnum):
         HNSW = "HNSW"
         HNSW_SQ = "HNSW_SQ"
         IVFFlat = "IVF_FLAT"
@@ -48,13 +87,13 @@ class DotSphericalConfig(DBConfig):
 
     _extra_empty_skip: ClassVar[frozenset[str]] = frozenset({"db_path", "lib_path"})
 
-    db_path: str = "/tmp/dot_spherical_vdbb_store"
+    db_path: str = _default_vdbb_dir()
     num_threads: int = 0
     lib_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "db_path": self.db_path or "/tmp/dot_spherical_vdbb_store",
+            "db_path": self.db_path or _default_vdbb_dir(),
             "num_threads": int(self.num_threads),
             "lib_path": self.lib_path or None,
         }

@@ -38,14 +38,25 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import faiss  # type: ignore
-import hnswlib  # type: ignore
-from usearch.index import Index as USearchIndex  # type: ignore
+try:
+    import faiss  # type: ignore
+except ImportError:
+    faiss = None  # type: ignore
+
+try:
+    import hnswlib  # type: ignore
+except ImportError:
+    hnswlib = None  # type: ignore
+
+try:
+    from usearch.index import Index as USearchIndex  # type: ignore
+except ImportError:
+    USearchIndex = None  # type: ignore
 
 from paley_core import factorize_paley2
-from spherical_index import SphericalHNSWIndex, SphericalIVFIndex, SphericalIndex, _compute_apl_pole
+from spherical_index import SphericalHNSWIndex, SphericalIVFIndex, SphericalIndex
 
-DATA_DIR = Path(os.environ.get("SPH_VECDB_DATA", "/Volumes/2tb!/spherical_vecdb_data"))
+DATA_DIR = Path(os.environ.get("SPH_VECDB_DATA", str(_REPO_ROOT / "data")))
 OUT_JSON = Path(__file__).resolve().parent / "results" / "bench_leaderboard_head_to_head.json"
 
 
@@ -693,7 +704,6 @@ def run_suite_c_real_mips_and_1m_scale() -> dict:
 
         # 1. DOT Flat-Paley4 (exact brute-force 4-bit + APL, 0% pad)
         flat1m = SphericalIndex(dim=D, use_apl=True, exact_int8_lsq=True)
-        flat1m.mu_pole = _compute_apl_pole(train_cos, D)
         t0 = time.perf_counter()
         for _, ch in iter_npy_chunks(db_p, chunk_rows=ch_rows, normalize=True):
             flat1m.add(ch, n_threads=8)
@@ -744,7 +754,6 @@ def run_suite_c_real_mips_and_1m_scale() -> dict:
 
         # 3. DOT HNSW-Paley4 (M=12, ef_c=96, pure 4-bit + APL, 0% pad)
         hnsw1m = SphericalHNSWIndex(dim=D, M=12, ef_construction=96, use_apl=True, build_e8_residual=False)
-        hnsw1m.mu_pole = _compute_apl_pole(train_cos, D)
         t0 = time.perf_counter()
         for _, ch in iter_npy_chunks(db_p, chunk_rows=ch_rows, normalize=True):
             hnsw1m.add(ch, n_threads=8)
@@ -877,6 +886,11 @@ def run_suite_c_real_mips_and_1m_scale() -> dict:
 
 
 def main() -> None:
+    if faiss is None or hnswlib is None or USearchIndex is None:
+        raise RuntimeError(
+            "Head-to-head external baseline comparison requires optional packages: "
+            "pip install faiss-cpu hnswlib usearch"
+        )
     if "--suite-c-only" in sys.argv and OUT_JSON.exists():
         t_c0 = time.perf_counter()
         report = json.loads(OUT_JSON.read_text(encoding="utf-8"))

@@ -92,16 +92,6 @@ class _DotSphericalVIBEBase(BaseANN):
         self.res: Any = None
         self.name = "DotSphericalVecDB"
 
-    def _pad_batch_if_needed(self, X: np.ndarray) -> np.ndarray:
-        Xf = np.ascontiguousarray(X, dtype=np.float32)
-        if Xf.ndim != 2 or Xf.shape[0] == 0 or Xf.shape[1] <= 0:
-            raise ValueError(f"Expected non-empty 2D float32 array, got shape {Xf.shape}")
-        if self._eff_dim == self._raw_dim:
-            return Xf
-        out = np.zeros((Xf.shape[0], self._eff_dim), dtype=np.float32)
-        out[:, : self._raw_dim] = Xf
-        return out
-
     def supports_prepared_queries(self) -> bool:
         return True
 
@@ -129,7 +119,10 @@ class _DotSphericalVIBEBase(BaseANN):
     def prepare_batch_query(self, X: np.ndarray, n: int) -> None:
         if self._index is None:
             raise RuntimeError(f"{self.__class__.__name__}.prepare_batch_query() called before fit()")
-        self._batch_X = self._pad_batch_if_needed(X)
+        Xf = np.ascontiguousarray(X, dtype=np.float32)
+        if Xf.ndim != 2 or Xf.shape[0] == 0 or Xf.shape[1] <= 0:
+            raise ValueError(f"Expected non-empty 2D float32 array, got shape {Xf.shape}")
+        self._batch_X = Xf
         self._batch_k = max(1, int(n))
 
     def batch_query(self, X: np.ndarray, n: int) -> None:
@@ -179,10 +172,8 @@ class DotSphericalHNSW(_DotSphericalVIBEBase):
         if Xf.ndim != 2 or Xf.shape[0] == 0 or Xf.shape[1] <= 0:
             raise ValueError(f"Expected non-empty 2D float32 array in fit(), got {Xf.shape}")
         self._raw_dim = int(Xf.shape[1])
-        self._eff_dim = _align_dim32(self._raw_dim)
-        Xp = self._pad_batch_if_needed(Xf)
         self._index = SphericalHNSWIndex(
-            dim=self._eff_dim,
+            dim=self._raw_dim,
             M=self.M,
             ef_construction=self.ef_construction,
             metric=self._metric,
@@ -190,7 +181,8 @@ class DotSphericalHNSW(_DotSphericalVIBEBase):
             build_e8_residual=self.e8_residual,
             build_fp16_rerank=self.fp16_rerank,
         )
-        self._index.add(Xp, n_threads=self.n_threads)
+        self._eff_dim = self._index.eff_dim
+        self._index.add(Xf, n_threads=self.n_threads)
         self._prep_buf = self._index.new_prepared_buffer(top_k=100)
 
     def set_query_arguments(self, ef_search: Any, rerank_k: int = 0) -> None:
@@ -256,12 +248,10 @@ class DotSphericalIVF(_DotSphericalVIBEBase):
         if Xf.ndim != 2 or Xf.shape[0] == 0 or Xf.shape[1] <= 0:
             raise ValueError(f"Expected non-empty 2D float32 array in fit(), got {Xf.shape}")
         self._raw_dim = int(Xf.shape[1])
-        self._eff_dim = _align_dim32(self._raw_dim)
-        Xp = self._pad_batch_if_needed(Xf)
-        c_eff = min(self.nlist, max(1, Xp.shape[0] // 16))
+        c_eff = min(self.nlist, max(1, Xf.shape[0] // 16))
         self.nlist = c_eff
         self._index = SphericalIVFIndex(
-            dim=self._eff_dim,
+            dim=self._raw_dim,
             nlist=c_eff,
             metric=self._metric,
             use_apl=self.use_apl,
@@ -269,7 +259,8 @@ class DotSphericalIVF(_DotSphericalVIBEBase):
             build_e8_residual=self.e8_residual,
             build_fp16_rerank=self.fp16_rerank,
         )
-        self._index.add(Xp, n_threads=self.n_threads)
+        self._eff_dim = self._index.eff_dim
+        self._index.add(Xf, n_threads=self.n_threads)
         self._prep_buf = self._index.new_prepared_buffer(top_k=100)
 
     def set_query_arguments(self, nprobe: Any, rerank_k: int = 0, prefilter_1bit_m: int = 0) -> None:

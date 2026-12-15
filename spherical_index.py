@@ -1,33 +1,37 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spherical_index.py (v3.0: Flat, Cascade, IVF-Paley4 & HNSW-Paley4 C++17 Engines)
+spherical_index.py (v2.3.0: Clean Python SDK over Modular C++17 `SVDB3` C99 ABI)
 ================================================================================
-Zero-Training Non-Power-of-Two Paley Type-II Spherical Vector Database Engine:
-  - SphericalIndex      : Brute-force 4-bit Zero-Unpack + 1-bit -> 4-bit Cascade + Zero-byte MIPS
-  - SphericalIVFIndex   : Pure C++17 Multi-Probe IVF over 4-bit Paley-II + APL Cone +
-                          1-bit intra-list prefilter + optional E8-240 / FP16 rerank
-  - SphericalHNSWIndex  : Pure C++17 Zero-Unpack HNSW Graph built & searched directly
-                          on packed 4-bit Paley-II codes (0 FP32 RAM!) + optional E8-240 / FP16 rerank
+Dataset-Free Non-Power-of-Two Paley Type-II 4-Bit Spherical Vector Database Engine:
+  - SphericalIndex      : 4-bit Zero-Unpack Flat + 1b->4b Cascade + 2v x 4q Batch
+  - SphericalIVFIndex   : Local-APL Spherical IVF + Auto-Train + List-Major 2v x 4q
+  - SphericalHNSWIndex  : 0-FP32 4-bit HNSW + Prop. 2(b)(ii) Strong Connectivity
 
-License: Non-Commercial Research License (see LICENSE).
+New in v2.3.0 (`SVDB3`):
+  - 100% of Paley-II rotation, APL projection, SIMD search, and reranking runs in C++17.
+  - Native support for arbitrary dimensions (`auto_align_32`, e.g. 100d, 200d, 300d, 768d, 1536d).
+  - Native 64-bit external IDs (`ids=...`), tombstone deletions (`remove_ids()`),
+    bitset pre-filtering (`allow_mask=...` with automatic `<2%` selectivity fallback),
+    thread-safe concurrent read/write (`std::shared_mutex`), and zero-copy `mmap=True` loading!
+
+License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
 No patent license is granted for commercial use.
+Patent Pending: Russian Patent Application No. 2026138011 (priority 06.12.2026).
 ================================================================================
 """
 from __future__ import annotations
 
 import ctypes
 import json
-import math
+import os
 import sys as _sys
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 import numpy as np
 
 from paley_core import (
-    LLOYD_4BIT_I8_F32,
-    LLOYD_MAX_4BIT,
     _apply_seam_butterfly_inplace,
     build_paley2_matrix,
     decompose_paley2,
@@ -35,176 +39,248 @@ from paley_core import (
     get_sign_flip,
 )
 
+__version__ = "2.3.0"
+
 LIB_EXT = "dylib" if _sys.platform == "darwin" else ("dll" if _sys.platform == "win32" else "so")
 LIB_PATH = Path(__file__).parent / f"libsph_vecdb_neon.{LIB_EXT}"
+MAX_SUPPORTED_DIM = 65536
+
+# C99 ABI constants (`include/dot_sph/c_api.h`)
+DOT_SPH_OK = 0
+DOT_SPH_ERR_CHECKSUM = -2
+DOT_SPH_ERR_CORRUPT = -3
+DOT_SPH_ERR_OUT_OF_MEM = -4
+DOT_SPH_ERR_IO = -5
+DOT_SPH_ERR_READ_ONLY = -7
+
+DOT_SPH_METRIC_COSINE = 0
+DOT_SPH_METRIC_MIPS = 1
+
+DOT_SPH_SIGN_NONE = 0
+DOT_SPH_SIGN_SPLITMIX64 = 1
+DOT_SPH_SIGN_CUSTOM = 2
+
+DOT_SPH_FLAG_USE_APL = 1 << 0
+DOT_SPH_FLAG_HAS_1BIT = 1 << 1
+DOT_SPH_FLAG_HAS_E8 = 1 << 2
+DOT_SPH_FLAG_HAS_FP16 = 1 << 3
+DOT_SPH_FLAG_MIPS = 1 << 4
+DOT_SPH_FLAG_LOCAL_APL = 1 << 5
+
+
+def align_dim32(dim: int) -> int:
+    d = int(dim)
+    if d <= 0 or d > MAX_SUPPORTED_DIM:
+        raise ValueError(f"dim must be in [1, {MAX_SUPPORTED_DIM}], got {dim}")
+    return ((d + 31) // 32) * 32
+
+
+def _resolve_lib_path() -> Path:
+    env_lib = os.environ.get("DOT_SPH_LIB_PATH")
+    if env_lib:
+        p = Path(env_lib)
+        if not p.is_file():
+            raise FileNotFoundError(f"DOT_SPH_LIB_PATH does not exist: {p}")
+        return p
+    if LIB_PATH.exists():
+        return LIB_PATH
+    parent = Path(__file__).resolve().parent
+    candidates = sorted(parent.glob(f"libsph_vecdb_neon*.{LIB_EXT}"))
+    if not candidates and _sys.platform == "darwin":
+        candidates = sorted(parent.glob("libsph_vecdb_neon*.so"))
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError(
+        f"Compiled native library not found at {LIB_PATH}. Run `make` or `pip install .` in the repository root first."
+    )
 
 
 def _load_neon_lib() -> ctypes.CDLL:
-    if not LIB_PATH.exists():
-        raise FileNotFoundError(
-            f"Compiled NEON library not found at {LIB_PATH}. Run `make` in the repository root first."
-        )
-    lib = ctypes.CDLL(str(LIB_PATH))
+    lib = ctypes.CDLL(str(_resolve_lib_path()))
 
     u8p = ctypes.POINTER(ctypes.c_uint8)
     u16p = ctypes.POINTER(ctypes.c_uint16)
+    u64p = ctypes.POINTER(ctypes.c_uint64)
     f32p = ctypes.POINTER(ctypes.c_float)
     i32p = ctypes.POINTER(ctypes.c_int32)
+    i64p = ctypes.POINTER(ctypes.c_int64)
     vp = ctypes.c_void_p
+    vpp = ctypes.POINTER(vp)
+    c_i32 = ctypes.c_int32
+    c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
+    c_sz = ctypes.c_size_t
 
-    lib.sph_fwht_batch_f32.argtypes = [f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+    # --- Modern SVDB3 C99 Public ABI (`dot_sph_*`) ---
+    lib.dot_sph_version.argtypes = []
+    lib.dot_sph_version.restype = ctypes.c_char_p
+    lib.dot_sph_backend_name.argtypes = []
+    lib.dot_sph_backend_name.restype = ctypes.c_char_p
+    lib.dot_sph_last_error.argtypes = []
+    lib.dot_sph_last_error.restype = ctypes.c_char_p
+
+    # PaleyPlan
+    lib.dot_sph_paley_create.argtypes = [c_i32, c_u32, c_u32, vpp]
+    lib.dot_sph_paley_create.restype = c_i32
+    lib.dot_sph_paley_destroy.argtypes = [vp]
+    lib.dot_sph_paley_destroy.restype = None
+    lib.dot_sph_paley_eff_dim.argtypes = [vp]
+    lib.dot_sph_paley_eff_dim.restype = c_i32
+    lib.dot_sph_paley_set_custom_signs.argtypes = [vp, f32p, f32p]
+    lib.dot_sph_paley_set_custom_signs.restype = c_i32
+    lib.dot_sph_paley_transform_batch.argtypes = [vp, f32p, c_i32, f32p, c_i32]
+    lib.dot_sph_paley_transform_batch.restype = c_i32
+    lib.dot_sph_paley_inverse_one.argtypes = [vp, f32p, f32p]
+    lib.dot_sph_paley_inverse_one.restype = c_i32
+
+    # FlatIndex
+    lib.dot_sph_flat_create.argtypes = [c_i32, c_u32, c_u32, c_u32, c_u32, vpp]
+    lib.dot_sph_flat_create.restype = c_i32
+    lib.dot_sph_flat_destroy.argtypes = [vp]
+    lib.dot_sph_flat_destroy.restype = None
+    lib.dot_sph_flat_set_custom_signs.argtypes = [vp, f32p, f32p]
+    lib.dot_sph_flat_set_custom_signs.restype = c_i32
+    lib.dot_sph_flat_add.argtypes = [vp, f32p, i64p, c_i32, c_i32]
+    lib.dot_sph_flat_add.restype = c_i32
+    lib.dot_sph_flat_remove_ids.argtypes = [vp, i64p, c_i32, i32p]
+    lib.dot_sph_flat_remove_ids.restype = c_i32
+    lib.dot_sph_flat_search.argtypes = [vp, f32p, c_i32, c_i32, c_i32, c_i32, u64p, c_sz, c_i32, i64p, f32p]
+    lib.dot_sph_flat_search.restype = c_i32
+    lib.dot_sph_flat_search_1bit.argtypes = [vp, f32p, c_i32, u64p, c_sz, c_i32, i64p, f32p]
+    lib.dot_sph_flat_search_1bit.restype = c_i32
+    lib.dot_sph_flat_save.argtypes = [vp, ctypes.c_char_p]
+    lib.dot_sph_flat_save.restype = c_i32
+    lib.dot_sph_flat_load.argtypes = [ctypes.c_char_p, vpp]
+    lib.dot_sph_flat_load.restype = c_i32
+    lib.dot_sph_flat_view_mmap.argtypes = [ctypes.c_char_p, c_i32, vpp]
+    lib.dot_sph_flat_view_mmap.restype = c_i32
+    lib.dot_sph_flat_ntotal.argtypes = [vp]
+    lib.dot_sph_flat_ntotal.restype = c_i32
+    lib.dot_sph_flat_raw_dim.argtypes = [vp]
+    lib.dot_sph_flat_raw_dim.restype = c_i32
+    lib.dot_sph_flat_eff_dim.argtypes = [vp]
+    lib.dot_sph_flat_eff_dim.restype = c_i32
+    lib.dot_sph_flat_flags.argtypes = [vp]
+    lib.dot_sph_flat_flags.restype = c_u32
+    lib.dot_sph_flat_seed.argtypes = [vp]
+    lib.dot_sph_flat_seed.restype = c_u32
+    lib.dot_sph_flat_sign_mode.argtypes = [vp]
+    lib.dot_sph_flat_sign_mode.restype = c_u32
+    lib.dot_sph_flat_ram_bytes.argtypes = [vp]
+    lib.dot_sph_flat_ram_bytes.restype = c_u64
+    lib.dot_sph_flat_is_readonly.argtypes = [vp]
+    lib.dot_sph_flat_is_readonly.restype = c_i32
+    lib.dot_sph_flat_has_ext_ids.argtypes = [vp]
+    lib.dot_sph_flat_has_ext_ids.restype = c_i32
+    lib.dot_sph_flat_raw_buffers.argtypes = [
+        vp,
+        ctypes.POINTER(u8p),
+        ctypes.POINTER(u16p),
+        ctypes.POINTER(u16p),
+        ctypes.POINTER(u8p),
+        ctypes.POINTER(u16p),
+    ]
+    lib.dot_sph_flat_raw_buffers.restype = c_i32
+
+    # IvfIndex
+    lib.dot_sph_ivf_create.argtypes = [c_i32, c_i32, c_u32, c_u32, c_u32, c_u32, vpp]
+    lib.dot_sph_ivf_create.restype = c_i32
+    lib.dot_sph_ivf_destroy.argtypes = [vp]
+    lib.dot_sph_ivf_destroy.restype = None
+    lib.dot_sph_ivf_set_custom_signs.argtypes = [vp, f32p, f32p]
+    lib.dot_sph_ivf_set_custom_signs.restype = c_i32
+    lib.dot_sph_ivf_set_auto_train_threshold.argtypes = [vp, c_i32]
+    lib.dot_sph_ivf_set_auto_train_threshold.restype = c_i32
+    lib.dot_sph_ivf_train.argtypes = [vp, f32p, c_i32, c_i32, c_i32]
+    lib.dot_sph_ivf_train.restype = c_i32
+    lib.dot_sph_ivf_add.argtypes = [vp, f32p, i64p, c_i32, c_i32]
+    lib.dot_sph_ivf_add.restype = c_i32
+    lib.dot_sph_ivf_flush.argtypes = [vp, c_i32]
+    lib.dot_sph_ivf_flush.restype = c_i32
+    lib.dot_sph_ivf_remove_ids.argtypes = [vp, i64p, c_i32, i32p]
+    lib.dot_sph_ivf_remove_ids.restype = c_i32
+    lib.dot_sph_ivf_search.argtypes = [vp, f32p, c_i32, c_i32, c_i32, c_i32, c_i32, u64p, c_sz, c_i32, i64p, f32p]
+    lib.dot_sph_ivf_search.restype = c_i32
+    lib.dot_sph_ivf_save.argtypes = [vp, ctypes.c_char_p]
+    lib.dot_sph_ivf_save.restype = c_i32
+    lib.dot_sph_ivf_load.argtypes = [ctypes.c_char_p, vpp]
+    lib.dot_sph_ivf_load.restype = c_i32
+    lib.dot_sph_ivf_view_mmap.argtypes = [ctypes.c_char_p, c_i32, vpp]
+    lib.dot_sph_ivf_view_mmap.restype = c_i32
+    lib.dot_sph_ivf_ntotal.argtypes = [vp]
+    lib.dot_sph_ivf_ntotal.restype = c_i32
+    lib.dot_sph_ivf_nlist.argtypes = [vp]
+    lib.dot_sph_ivf_nlist.restype = c_i32
+    lib.dot_sph_ivf_is_trained.argtypes = [vp]
+    lib.dot_sph_ivf_is_trained.restype = c_i32
+    lib.dot_sph_ivf_raw_dim.argtypes = [vp]
+    lib.dot_sph_ivf_raw_dim.restype = c_i32
+    lib.dot_sph_ivf_eff_dim.argtypes = [vp]
+    lib.dot_sph_ivf_eff_dim.restype = c_i32
+    lib.dot_sph_ivf_flags.argtypes = [vp]
+    lib.dot_sph_ivf_flags.restype = c_u32
+    lib.dot_sph_ivf_seed.argtypes = [vp]
+    lib.dot_sph_ivf_seed.restype = c_u32
+    lib.dot_sph_ivf_sign_mode.argtypes = [vp]
+    lib.dot_sph_ivf_sign_mode.restype = c_u32
+    lib.dot_sph_ivf_ram_bytes.argtypes = [vp]
+    lib.dot_sph_ivf_ram_bytes.restype = c_u64
+    lib.dot_sph_ivf_is_readonly.argtypes = [vp]
+    lib.dot_sph_ivf_is_readonly.restype = c_i32
+    lib.dot_sph_ivf_has_ext_ids.argtypes = [vp]
+    lib.dot_sph_ivf_has_ext_ids.restype = c_i32
+
+    # HnswIndex
+    lib.dot_sph_hnsw_create.argtypes = [c_i32, c_i32, c_i32, c_u32, c_u32, c_u32, c_u32, vpp]
+    lib.dot_sph_hnsw_create.restype = c_i32
+    lib.dot_sph_hnsw_destroy.argtypes = [vp]
+    lib.dot_sph_hnsw_destroy.restype = None
+    lib.dot_sph_hnsw_set_custom_signs.argtypes = [vp, f32p, f32p]
+    lib.dot_sph_hnsw_set_custom_signs.restype = c_i32
+    lib.dot_sph_hnsw_add.argtypes = [vp, f32p, i64p, c_i32, c_i32]
+    lib.dot_sph_hnsw_add.restype = c_i32
+    lib.dot_sph_hnsw_remove_ids.argtypes = [vp, i64p, c_i32, i32p]
+    lib.dot_sph_hnsw_remove_ids.restype = c_i32
+    lib.dot_sph_hnsw_search.argtypes = [vp, f32p, c_i32, c_i32, c_i32, c_i32, u64p, c_sz, c_i32, i64p, f32p]
+    lib.dot_sph_hnsw_search.restype = c_i32
+    lib.dot_sph_hnsw_save.argtypes = [vp, ctypes.c_char_p]
+    lib.dot_sph_hnsw_save.restype = c_i32
+    lib.dot_sph_hnsw_load.argtypes = [ctypes.c_char_p, vpp]
+    lib.dot_sph_hnsw_load.restype = c_i32
+    lib.dot_sph_hnsw_view_mmap.argtypes = [ctypes.c_char_p, c_i32, vpp]
+    lib.dot_sph_hnsw_view_mmap.restype = c_i32
+    lib.dot_sph_hnsw_ntotal.argtypes = [vp]
+    lib.dot_sph_hnsw_ntotal.restype = c_i32
+    lib.dot_sph_hnsw_raw_dim.argtypes = [vp]
+    lib.dot_sph_hnsw_raw_dim.restype = c_i32
+    lib.dot_sph_hnsw_eff_dim.argtypes = [vp]
+    lib.dot_sph_hnsw_eff_dim.restype = c_i32
+    lib.dot_sph_hnsw_m.argtypes = [vp]
+    lib.dot_sph_hnsw_m.restype = c_i32
+    lib.dot_sph_hnsw_ef_construction.argtypes = [vp]
+    lib.dot_sph_hnsw_ef_construction.restype = c_i32
+    lib.dot_sph_hnsw_flags.argtypes = [vp]
+    lib.dot_sph_hnsw_flags.restype = c_u32
+    lib.dot_sph_hnsw_seed.argtypes = [vp]
+    lib.dot_sph_hnsw_seed.restype = c_u32
+    lib.dot_sph_hnsw_sign_mode.argtypes = [vp]
+    lib.dot_sph_hnsw_sign_mode.restype = c_u32
+    lib.dot_sph_hnsw_ram_bytes.argtypes = [vp]
+    lib.dot_sph_hnsw_ram_bytes.restype = c_u64
+    lib.dot_sph_hnsw_is_readonly.argtypes = [vp]
+    lib.dot_sph_hnsw_is_readonly.restype = c_i32
+    lib.dot_sph_hnsw_has_ext_ids.argtypes = [vp]
+    lib.dot_sph_hnsw_has_ext_ids.restype = c_i32
+    lib.dot_sph_hnsw_reachable_layer0.argtypes = [vp]
+    lib.dot_sph_hnsw_reachable_layer0.restype = c_i32
+
+    # --- Legacy v2.1/v2.2/v2.3 compatibility bindings ---
+    lib.sph_vecdb_backend_name.argtypes = []
+    lib.sph_vecdb_backend_name.restype = ctypes.c_char_p
+    lib.sph_fwht_batch_f32.argtypes = [f32p, c_i32, c_i32, c_i32]
     lib.sph_fwht_batch_f32.restype = None
-
-    lib.sph4_pack_codes.argtypes = [u8p, u8p, ctypes.c_int32, ctypes.c_int32]
-    lib.sph4_pack_codes.restype = None
-
-    lib.sph4_search_neon.argtypes = [
-        u8p, u16p, ctypes.c_int32, ctypes.c_int32,
-        f32p, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph4_search_neon.restype = None
-
-    lib.sph4_search_apl_neon.argtypes = [
-        u8p, u16p, u16p, ctypes.c_float, ctypes.c_float,
-        ctypes.c_int32, ctypes.c_int32,
-        f32p, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph4_search_apl_neon.restype = None
-
-    lib.sph4_search_batch_neon.argtypes = [
-        u8p, u16p, ctypes.c_int32, ctypes.c_int32,
-        f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph4_search_batch_neon.restype = None
-
-    lib.sph4_rerank_candidates_neon.argtypes = [
-        u8p, u16p, ctypes.c_int32, f32p, i32p,
-        ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph4_rerank_candidates_neon.restype = None
-
-    lib.sph4_rerank_candidates_safe_neon.argtypes = [
-        u8p, u16p, ctypes.c_int32, ctypes.c_int32, f32p, i32p,
-        ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph4_rerank_candidates_safe_neon.restype = None
-
-    if hasattr(lib, "sph4_rerank_candidates_apl_neon"):
-        lib.sph4_rerank_candidates_apl_neon.argtypes = [
-            u8p, u16p, u16p, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32, f32p, i32p,
-            ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph4_rerank_candidates_apl_neon.restype = None
-
-    lib.sph1_shortlist_neon.argtypes = [
-        u8p, u16p, ctypes.c_int32, ctypes.c_int32,
-        u8p, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph1_shortlist_neon.restype = None
-
-    if hasattr(lib, "sph1_shortlist_apl_neon"):
-        lib.sph1_shortlist_apl_neon.argtypes = [
-            u8p, u16p, u16p, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32,
-            u8p, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph1_shortlist_apl_neon.restype = None
-
-    lib.sph1_to_sph4_cascade_neon.argtypes = [
-        u8p, u16p, u8p, u16p, ctypes.c_int32, ctypes.c_int32,
-        u8p, f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
-    lib.sph1_to_sph4_cascade_neon.restype = None
-
-    if hasattr(lib, "sph1_to_sph4_cascade_apl_neon"):
-        lib.sph1_to_sph4_cascade_apl_neon.argtypes = [
-            u8p, u16p, u8p, u16p, u16p, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32,
-            u8p, f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph1_to_sph4_cascade_apl_neon.restype = None
-
-    lib.fp32_search_neon.argtypes = [
-        f32p, ctypes.c_int32, ctypes.c_int32,
-        f32p, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-    ]
+    lib.fp32_search_neon.argtypes = [f32p, c_i32, c_i32, f32p, c_i32, c_i32, i32p, f32p]
     lib.fp32_search_neon.restype = None
-
-    # Phase 2 C++17 Encoder + IVF + HNSW bindings
-    if hasattr(lib, "sph_f32_to_fp16_batch"):
-        lib.sph_f32_to_fp16_batch.argtypes = [f32p, u16p, ctypes.c_int64, ctypes.c_int32]
-        lib.sph_f32_to_fp16_batch.restype = None
-
-        lib.sph4_quantize_rotated_batch.argtypes = [
-            f32p, f32p, f32p, ctypes.c_int32, ctypes.c_int32,
-            ctypes.c_int32, ctypes.c_int32, u8p, u16p, f32p, u8p, u16p,
-        ]
-        lib.sph4_quantize_rotated_batch.restype = None
-
-        lib.sph_e8_encode_residuals.argtypes = [
-            f32p, u8p, f32p, f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, u8p, u16p,
-        ]
-        lib.sph_e8_encode_residuals.restype = None
-
-        lib.sph_ivf_create.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32]
-        lib.sph_ivf_create.restype = vp
-        lib.sph_ivf_destroy.argtypes = [vp]
-        lib.sph_ivf_destroy.restype = None
-        lib.sph_ivf_ntotal.argtypes = [vp]
-        lib.sph_ivf_ntotal.restype = ctypes.c_int32
-        if hasattr(lib, "sph_ivf_nlist"):
-            lib.sph_ivf_nlist.argtypes = [vp]
-            lib.sph_ivf_nlist.restype = ctypes.c_int32
-        lib.sph_ivf_ram_bytes.argtypes = [vp]
-        lib.sph_ivf_ram_bytes.restype = ctypes.c_uint64
-        lib.sph_ivf_train.argtypes = [vp, f32p, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, ctypes.c_int32]
-        lib.sph_ivf_train.restype = None
-        lib.sph_ivf_add_batch.argtypes = [
-            vp, f32p, u8p, u16p, u16p, u8p, u16p, u8p, u16p, u16p, ctypes.c_int32, ctypes.c_int32,
-        ]
-        lib.sph_ivf_add_batch.restype = None
-        lib.sph_ivf_search.argtypes = [
-            vp, f32p, u8p, f32p, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph_ivf_search.restype = None
-        lib.sph_ivf_search_batch.argtypes = [
-            vp, f32p, u8p, f32p, f32p, f32p, ctypes.c_int32,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph_ivf_search_batch.restype = None
-        lib.sph_ivf_save.argtypes = [vp, ctypes.c_char_p]
-        lib.sph_ivf_save.restype = ctypes.c_int32
-        lib.sph_ivf_load.argtypes = [ctypes.c_char_p, i32p]
-        lib.sph_ivf_load.restype = vp
-
-        lib.sph_hnsw_create.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32]
-        lib.sph_hnsw_create.restype = vp
-        lib.sph_hnsw_destroy.argtypes = [vp]
-        lib.sph_hnsw_destroy.restype = None
-        lib.sph_hnsw_ntotal.argtypes = [vp]
-        lib.sph_hnsw_ntotal.restype = ctypes.c_int32
-        lib.sph_hnsw_ram_bytes.argtypes = [vp]
-        lib.sph_hnsw_ram_bytes.restype = ctypes.c_uint64
-        lib.sph_hnsw_add_batch.argtypes = [
-            vp, u8p, u16p, u16p, u8p, u16p, u16p, ctypes.c_int32, ctypes.c_uint32, ctypes.c_int32,
-        ]
-        lib.sph_hnsw_add_batch.restype = None
-        lib.sph_hnsw_search.argtypes = [
-            vp, f32p, f32p, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph_hnsw_search.restype = None
-        lib.sph_hnsw_search_batch.argtypes = [
-            vp, f32p, f32p, f32p, f32p, ctypes.c_int32,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, i32p, f32p,
-        ]
-        lib.sph_hnsw_search_batch.restype = None
-        lib.sph_hnsw_save.argtypes = [vp, ctypes.c_char_p]
-        lib.sph_hnsw_save.restype = ctypes.c_int32
-        lib.sph_hnsw_load.argtypes = [ctypes.c_char_p, i32p]
-        lib.sph_hnsw_load.restype = vp
 
     return lib
 
@@ -212,86 +288,33 @@ def _load_neon_lib() -> ctypes.CDLL:
 _LIB = _load_neon_lib()
 
 
-def paley2_transform_fast_cpp(
-    X: np.ndarray,
-    blocks: Tuple[Tuple[int, int], ...],
-    use_sign_flip: bool = True,
-    seed: int = 20261204,
-    n_threads: int = 8,
-) -> np.ndarray:
-    """Fast native C++17 Radix-4 FWHT + Paley-II H_m transform (zero padding)."""
-    orig_shape = X.shape
-    D = orig_shape[-1]
-    Y = np.array(X, dtype=np.float32, copy=True, order="C").reshape(-1, D)
-    N = Y.shape[0]
-    if N == 0:
-        return Y.reshape(orig_shape)
-    if use_sign_flip:
-        Y *= get_sign_flip(D, seed=seed)
-
-    if len(blocks) == 1:
-        m, p = blocks[0]
-        _LIB.sph_fwht_batch_f32(
-            Y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            N * m,
-            p,
-            int(n_threads),
-        )
-        if m > 1:
-            Hm = build_paley2_matrix(m)
-            if N == 1:
-                V = Y.reshape(m, p)
-                Y[0] = (Hm @ V).ravel()
-            else:
-                V = Y.reshape(N, m, p)
-                Y[:] = np.matmul(Hm, V).reshape(N, D)
-    else:
-        off = 0
-        for m, p in blocks:
-            blen = m * p
-            sub = np.ascontiguousarray(Y[:, off : off + blen])
-            _LIB.sph_fwht_batch_f32(
-                sub.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                N * m,
-                p,
-                int(n_threads),
-            )
-            if m > 1:
-                Hm = build_paley2_matrix(m)
-                sub = np.matmul(Hm, sub.reshape(N, m, p)).reshape(N, blen)
-            Y[:, off : off + blen] = sub
-            off += blen
-        len1 = blocks[0][0] * blocks[0][1]
-        len2 = blocks[1][0] * blocks[1][1]
-        _apply_seam_butterfly_inplace(Y, len1, len2, seed if use_sign_flip else 0, inverse=False)
-
-    return Y.reshape(orig_shape)
+def _check_status(rc: int, op: str = "dot_sph") -> None:
+    if rc == DOT_SPH_OK:
+        return
+    raw_err = _LIB.dot_sph_last_error()
+    detail = raw_err.decode("utf-8", errors="replace") if raw_err else f"status={rc}"
+    if rc in (DOT_SPH_ERR_CHECKSUM, DOT_SPH_ERR_CORRUPT):
+        raise ValueError(f"{op} failed ({rc}): {detail}")
+    if rc == DOT_SPH_ERR_OUT_OF_MEM:
+        raise MemoryError(f"{op} failed ({rc}): {detail}")
+    if rc == DOT_SPH_ERR_IO:
+        raise IOError(f"{op} failed ({rc}): {detail}")
+    if rc == DOT_SPH_ERR_READ_ONLY:
+        raise PermissionError(f"{op} failed ({rc}): {detail}")
+    raise ValueError(f"{op} failed ({rc}): {detail}")
 
 
-def _compute_apl_pole(X: np.ndarray, dim: int) -> np.ndarray:
-    sample = X[: min(len(X), 16384)]
-    sn = sample / np.maximum(np.linalg.norm(sample, axis=1, keepdims=True), 1e-12)
-    mu = sn.mean(axis=0, dtype=np.float64).astype(np.float32)
-    mn = float(np.linalg.norm(mu))
-    if mn > 1e-7:
-        return np.ascontiguousarray(mu / mn, dtype=np.float32)
-    pole = np.zeros(dim, dtype=np.float32)
-    pole[0] = 1.0
-    return pole
-
-
-def _compute_mips_norm_scale(X: np.ndarray) -> float:
-    """
-    Compute 1 global FP32 scale (0 extra bytes/vector!) so MIPS norms sit cleanly
-    inside IEEE-754 FP16 dynamic range [6e-5 .. 65504] even for extreme norm distributions.
-    For typical embeddings (max_norm in [0.01, 512]), returns exact 1.0 (no-op).
-    """
-    sample = X[: min(len(X), 16384)]
-    norms = np.linalg.norm(sample, axis=1)
-    max_n = float(np.max(norms)) if norms.size > 0 else 0.0
-    if max_n > 512.0 or (0.0 < max_n < 1e-2):
-        return max_n / 64.0
-    return 1.0
+def _validate_matrix(vectors: np.ndarray, dim: int, allow_empty: bool = True) -> np.ndarray:
+    X = np.ascontiguousarray(vectors, dtype=np.float32)
+    if X.ndim == 1:
+        X = X[None, :]
+    if X.ndim != 2 or X.shape[1] != dim:
+        raise ValueError(f"Expected 2D float32 array of shape (N, {dim}), got {X.shape}")
+    if not allow_empty and X.shape[0] == 0:
+        raise ValueError("Expected non-empty vector array")
+    if X.shape[0] > 0 and not np.all(np.isfinite(X)):
+        raise ValueError("Input vectors contain NaN or Inf")
+    return X
 
 
 def _validate_single_query(query: np.ndarray, dim: int) -> np.ndarray:
@@ -310,187 +333,158 @@ def _validate_single_query(query: np.ndarray, dim: int) -> np.ndarray:
     return q
 
 
-def _encode_chunk_cpp(
-    Xc: np.ndarray,
-    blocks: Tuple[Tuple[int, int], ...],
-    metric: str,
-    use_sign_flip: bool,
-    seed: int,
-    use_apl: bool,
-    mu_pole: Optional[np.ndarray],
-    lut4: np.ndarray,
-    build_1bit: bool,
-    build_e8: bool,
-    build_fp16: bool,
-    n_threads: int = 8,
-    mips_norm_scale: float = 1.0,
-):
-    """Shared multi-threaded C++17 spherical encoder for Flat, IVF, and HNSW indices."""
-    nc, D = Xc.shape
-    norms = np.linalg.norm(Xc, axis=1, keepdims=True)
-    zero_mask = (norms.squeeze(1) < 1e-12)
-    safe_norms = np.maximum(norms, 1e-12)
-    Xn = Xc / safe_norms
-    inv_ms = 1.0 / mips_norm_scale if (metric == "mips" and mips_norm_scale != 1.0) else 1.0
-    scaled_norms = (norms.squeeze(1) * inv_ms).astype(np.float32)
+def _validate_ext_ids(ids: Optional[Iterable[int] | np.ndarray], n_vecs: int) -> Optional[np.ndarray]:
+    if ids is None:
+        return None
+    arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64))
+    if arr.ndim != 1 or arr.shape[0] != n_vecs:
+        raise ValueError(f"ids length {arr.shape} must match vector count ({n_vecs},)")
+    return arr
 
-    beta_u16: Optional[np.ndarray] = None
-    if use_apl and mu_pole is not None:
-        b_val = np.clip(Xn @ mu_pole, -1.0, 1.0)
-        if metric == "mips":
-            b_scaled = np.clip(b_val * scaled_norms, -65504.0, 65504.0)
-            b_f16 = b_scaled.astype(np.float16)
-            safe_sn = np.maximum(scaled_norms, 1e-12)
-            bf = np.clip(b_f16.astype(np.float32) / safe_sn, -1.0, 1.0)
+
+class _OwnedReadOnlyArray(np.ndarray):
+    """Read-only zero-copy NumPy view that pins the owning C++ index handle against GC Use-After-Free."""
+
+    _owner: Any
+
+    def __array_finalize__(self, obj: Any) -> None:
+        if obj is None:
+            return
+        self._owner = getattr(obj, "_owner", None)
+
+
+def _wrap_raw_buffer_view(arr: Optional[np.ndarray], owner: Any, zero_copy: bool) -> Optional[np.ndarray]:
+    if arr is None:
+        return None
+    if not zero_copy:
+        snap = arr.copy()
+        snap.setflags(write=False)
+        return snap
+    view = arr.view(_OwnedReadOnlyArray)
+    view._owner = owner
+    view.setflags(write=False)
+    return view
+
+
+def _pack_allow_bitset(allow_mask: Optional[np.ndarray | Iterable[int]], ntotal: int) -> Optional[np.ndarray]:
+    """
+    Convert an allow filter into a C++ little-endian `uint64` bitset:
+      - `bool` 1D array of shape `(ntotal,)`: True entries mark allowed 0-based internal positions.
+      - `uint64` 1D array: treated directly as pre-packed 64-bit bitset words (zero-copy pass-through).
+      - `int32` / `int64` / sequence of integers: list of allowed 0-based internal indices
+        (pass `int64`, NOT `uint64`, when providing a list of indices).
+    """
+    if allow_mask is None or ntotal <= 0:
+        return None
+    arr = np.asarray(allow_mask)
+    if arr.dtype == np.uint64 and arr.ndim == 1:
+        return np.ascontiguousarray(arr, dtype=np.uint64)
+    n_words = (ntotal + 63) // 64
+    if arr.dtype == np.bool_:
+        if arr.ndim != 1 or arr.shape[0] != ntotal:
+            raise ValueError(f"Boolean allow_mask must have shape ({ntotal},), got {arr.shape}")
+        pad_len = n_words * 64
+        if pad_len > ntotal:
+            padded = np.zeros(pad_len, dtype=np.uint8)
+            padded[:ntotal] = arr
         else:
-            b_f16 = b_val.astype(np.float16)
-            bf = np.clip(b_f16.astype(np.float32), -1.0, 1.0)
-        b_f16[zero_mask] = np.float16(0.0)
-        U = Xn - bf[:, None] * mu_pole[None, :]
-        u_norm = np.linalg.norm(U, axis=1, keepdims=True)
-        r_perp = np.sqrt(np.maximum(0.0, 1.0 - bf * bf)).astype(np.float32)
-        deg_mask = (u_norm.squeeze(1) < 1e-12) | zero_mask
-        Xn = U / np.maximum(u_norm, 1e-12)
-        Xn[deg_mask] = 0.0
-        r_perp[deg_mask] = 0.0
-        beta_u16 = np.ascontiguousarray(b_f16).view(np.uint16)
-    else:
-        r_perp = np.ones(nc, dtype=np.float32)
-        r_perp[zero_mask] = 0.0
+            padded = arr.view(np.uint8)
+        packed_u8 = np.packbits(padded, bitorder="little")
+        return np.ascontiguousarray(packed_u8.view(np.uint64))
+    # Treat as list/array of allowed internal 0-based indices
+    if arr.size > 0 and np.issubdtype(arr.dtype, np.floating):
+        raise TypeError(f"allow_mask indices must be integer or bool, got floating dtype {arr.dtype}")
+    idx = np.asarray(arr, dtype=np.int64).ravel()
+    words = np.zeros(n_words, dtype=np.uint64)
+    valid = idx[(idx >= 0) & (idx < ntotal)].astype(np.uint64)
+    if valid.size > 0:
+        np.bitwise_or.at(words, valid >> np.uint64(6), np.uint64(1) << (valid & np.uint64(63)))
+    return words
 
-    r_eff = (r_perp * scaled_norms).astype(np.float32) if metric == "mips" else r_perp
-    r_eff = np.ascontiguousarray(r_eff, dtype=np.float32)
 
-    Y = paley2_transform_fast_cpp(Xn, blocks, use_sign_flip=use_sign_flip, seed=seed, n_threads=n_threads)
-    packed4 = np.empty((nc, D // 2), dtype=np.uint8)
-    alpha4_u16 = np.empty(nc, dtype=np.uint16)
-    alpha_unit = np.empty(nc, dtype=np.float32) if build_e8 else None
-    packed1 = np.empty((nc, D // 8), dtype=np.uint8) if build_1bit else None
-    alpha1_u16 = np.empty(nc, dtype=np.uint16) if build_1bit else None
+def _format_output_ids(ids64: np.ndarray, has_custom_ids: bool) -> np.ndarray:
+    if has_custom_ids:
+        return ids64
+    return ids64.astype(np.int32)
 
-    u8p = ctypes.POINTER(ctypes.c_uint8)
-    u16p = ctypes.POINTER(ctypes.c_uint16)
+
+def paley2_transform_fast_cpp(
+    X: np.ndarray,
+    blocks: Optional[Tuple[Tuple[int, int], ...]] = None,
+    use_sign_flip: bool = True,
+    seed: int = 20261204,
+    n_threads: int = 8,
+) -> np.ndarray:
+    """Fast C++17 Radix-4 FWHT + Paley-II H_m transform (kept compatible with paley_core NumPy signs)."""
+    orig_shape = X.shape
+    D = orig_shape[-1]
+    if blocks is None:
+        blocks = decompose_paley2(D)
+    Y = np.array(X, dtype=np.float32, copy=True, order="C").reshape(-1, D)
+    N = Y.shape[0]
+    if N == 0:
+        return Y.reshape(orig_shape)
+    if use_sign_flip:
+        Y *= get_sign_flip(D, seed=seed)
+
     f32p = ctypes.POINTER(ctypes.c_float)
-
-    _LIB.sph4_quantize_rotated_batch(
-        Y.ctypes.data_as(f32p),
-        r_eff.ctypes.data_as(f32p),
-        lut4.ctypes.data_as(f32p),
-        nc,
-        D,
-        1 if build_1bit else 0,
-        int(n_threads),
-        packed4.ctypes.data_as(u8p),
-        alpha4_u16.ctypes.data_as(u16p),
-        alpha_unit.ctypes.data_as(f32p) if alpha_unit is not None else f32p(),
-        packed1.ctypes.data_as(u8p) if packed1 is not None else u8p(),
-        alpha1_u16.ctypes.data_as(u16p) if alpha1_u16 is not None else u16p(),
-    )
-
-    e8_codes = None
-    e8_alpha_u16 = None
-    if build_e8 and alpha_unit is not None:
-        e8_codes = np.empty((nc, D // 8), dtype=np.uint8)
-        e8_alpha_u16 = np.empty(nc, dtype=np.uint16)
-        _LIB.sph_e8_encode_residuals(
-            Y.ctypes.data_as(f32p),
-            packed4.ctypes.data_as(u8p),
-            alpha_unit.ctypes.data_as(f32p),
-            r_eff.ctypes.data_as(f32p),
-            nc,
-            D,
-            int(n_threads),
-            e8_codes.ctypes.data_as(u8p),
-            e8_alpha_u16.ctypes.data_as(u16p),
-        )
-
-    raw_fp16_u16 = None
-    if build_fp16:
-        src_for_rerank = (Xc * inv_ms) if metric == "mips" else (Xc / safe_norms)
-        src_c = np.ascontiguousarray(src_for_rerank, dtype=np.float32)
-        raw_fp16_u16 = np.empty((nc, D), dtype=np.uint16)
-        _LIB.sph_f32_to_fp16_batch(
-            src_c.ctypes.data_as(f32p),
-            raw_fp16_u16.ctypes.data_as(u16p),
-            nc * D,
-            int(n_threads),
-        )
-
-    return Y, packed4, alpha4_u16, beta_u16, packed1, alpha1_u16, e8_codes, e8_alpha_u16, raw_fp16_u16
+    if len(blocks) == 1:
+        m, p = blocks[0]
+        _LIB.sph_fwht_batch_f32(Y.ctypes.data_as(f32p), N * m, p, int(n_threads))
+        if m > 1:
+            Hm = build_paley2_matrix(m)
+            Y[:] = np.matmul(Hm, Y.reshape(N, m, p)).reshape(N, D)
+    else:
+        off = 0
+        for m, p in blocks:
+            blen = m * p
+            sub = np.ascontiguousarray(Y[:, off : off + blen])
+            _LIB.sph_fwht_batch_f32(sub.ctypes.data_as(f32p), N * m, p, int(n_threads))
+            if m > 1:
+                Hm = build_paley2_matrix(m)
+                sub = np.matmul(Hm, sub.reshape(N, m, p)).reshape(N, blen)
+            Y[:, off : off + blen] = sub
+            off += blen
+        len1 = blocks[0][0] * blocks[0][1]
+        len2 = blocks[1][0] * blocks[1][1]
+        _apply_seam_butterfly_inplace(Y, len1, len2, seed if use_sign_flip else 0, inverse=False)
+    return Y.reshape(orig_shape)
 
 
 class _PreparedQueryBuffer:
     """
-    Reusable zero-allocation single-query state for low-latency VIBE / ANN runners.
-    Holds pre-cached transform factors (sign-flip, symmetric Paley H_m matrices)
-    and contiguous scratch/output buffers; computes 100% of query math in run().
+    Zero-allocation single-query buffer for VIBE / ann-benchmarks / low-latency runners.
+    Stages raw `float32` query once and executes 100% of Paley-II rotation + SIMD search
+    inside C++17 in a single C99 ABI call (`< 2.5 us` transform overhead!).
     """
 
-    def __init__(
-        self,
-        dim: int,
-        blocks: Tuple[Tuple[int, int], ...],
-        metric: str,
-        use_sign_flip: bool,
-        seed: int,
-        use_apl: bool,
-        mu_pole: Optional[np.ndarray],
-        top_k: int = 10,
-    ) -> None:
-        self.dim = int(dim)
-        self.blocks = blocks
-        self.metric = metric
-        self.use_sign_flip = bool(use_sign_flip)
-        self.seed = int(seed)
-        self.use_apl = bool(use_apl and mu_pole is not None)
-        self.mu_pole = np.ascontiguousarray(mu_pole, dtype=np.float32) if mu_pole is not None else None
-
-        self.sign_flip = (
-            np.ascontiguousarray(get_sign_flip(self.dim, seed=self.seed), dtype=np.float32)
-            if self.use_sign_flip
-            else None
-        )
-        self.block_plans: list[Tuple[int, int, int, Optional[np.ndarray]]] = []
-        off = 0
-        for m, p in self.blocks:
-            blen = m * p
-            Hm = np.ascontiguousarray(build_paley2_matrix(m), dtype=np.float32) if m > 1 else None
-            self.block_plans.append((off, m, p, Hm))
-            off += blen
-
-        self.q_raw = np.empty(self.dim, dtype=np.float32)
-        self.q_unit = np.empty(self.dim, dtype=np.float32)
-        self.q_work = np.empty(self.dim, dtype=np.float32)
-        self.q_rot = np.empty(self.dim, dtype=np.float32)
-        self.q_p1 = np.empty(self.dim // 8, dtype=np.uint8)
+    def __init__(self, raw_dim: int, top_k: int = 10) -> None:
+        self.dim = int(raw_dim)
+        self.q_raw = np.zeros(self.dim, dtype=np.float32)
         self.q_raw_ptr = self.q_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        self.q_unit_ptr = self.q_unit.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        self.q_work_ptr = self.q_work.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        self.q_rot_ptr = self.q_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        self.q_p1_ptr = self.q_p1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-
-        self.sub_bufs = (
-            [np.empty(m * p, dtype=np.float32) for _, m, p, _ in self.block_plans]
-            if len(self.block_plans) > 1
-            else []
-        )
-        self.sub_ptrs = [b.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) for b in self.sub_bufs]
 
         self.k_cap = 0
         self.k_eff = 0
+        self.has_custom_ids = False
+        self.out_ids64 = np.empty(0, dtype=np.int64)
         self.out_idx = np.empty(0, dtype=np.int32)
         self.out_sc = np.empty(0, dtype=np.float32)
-        self.out_idx_ptr = self.out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        self.out_ids64_ptr = self.out_ids64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
         self.out_sc_ptr = self.out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.ensure_top_k(max(1, int(top_k)))
+
+    def ids_view(self, k: Optional[int] = None) -> np.ndarray:
+        kk = self.k_eff if k is None else int(k)
+        return self.out_ids64[:kk] if self.has_custom_ids else self.out_idx[:kk]
 
     def ensure_top_k(self, k: int) -> None:
         kk = max(1, int(k))
         if kk > self.k_cap:
             self.k_cap = kk
+            self.out_ids64 = np.empty(kk, dtype=np.int64)
             self.out_idx = np.empty(kk, dtype=np.int32)
             self.out_sc = np.empty(kk, dtype=np.float32)
-            self.out_idx_ptr = self.out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            self.out_ids64_ptr = self.out_ids64.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
             self.out_sc_ptr = self.out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.k_eff = kk
 
@@ -498,139 +492,26 @@ class _PreparedQueryBuffer:
         q = np.asarray(vec, dtype=np.float32)
         if q.ndim == 2 and q.shape[0] == 1:
             q = q[0]
-        if raw_dim is not None and raw_dim < self.dim:
-            if q.ndim != 1 or q.shape[0] != raw_dim:
-                raise ValueError(f"Expected 1D query of length {raw_dim}, got {q.shape}")
-            self.q_raw[:raw_dim] = q
-            self.q_raw[raw_dim:] = 0.0
-        else:
-            if q.ndim != 1 or q.shape[0] != self.dim:
-                raise ValueError(f"Expected 1D query of shape ({self.dim},), got {q.shape}")
+        if q.ndim != 1:
+            raise ValueError(f"Expected 1D query, got {q.shape}")
+        rdim = self.dim if raw_dim is None else int(raw_dim)
+        if q.shape[0] == self.dim:
             np.copyto(self.q_raw, q)
-
-    def compute_rotated_query(self, validate_finite: bool = True) -> Tuple[float, float]:
-        if validate_finite and not np.all(np.isfinite(self.q_raw)):
-            raise ValueError("Query contains NaN or Inf")
-        norm2 = float(np.dot(self.q_raw, self.q_raw))
-        if norm2 < 1e-24:
-            self.q_unit.fill(0.0)
-            self.q_rot.fill(0.0)
-            self.q_p1.fill(0)
-            return 0.0, 0.0
-        qnorm = math.sqrt(norm2)
-        inv_norm = np.float32(1.0 / qnorm)
-        np.multiply(self.q_raw, inv_norm, out=self.q_unit)
-        eff_scale = qnorm if self.metric == "mips" else 1.0
-
-        if self.use_apl and self.mu_pole is not None:
-            bq_unit = float(np.dot(self.q_unit, self.mu_pole))
-            if bq_unit > 1.0:
-                bq_unit = 1.0
-            elif bq_unit < -1.0:
-                bq_unit = -1.0
-            np.copyto(self.q_work, self.q_unit)
-            self.q_work -= np.float32(bq_unit) * self.mu_pole
-            u2 = float(np.dot(self.q_work, self.q_work))
-            if u2 < 1e-24:
-                self.q_rot.fill(0.0)
-                self.q_p1.fill(0)
-                return bq_unit * eff_scale, 0.0
-            self.q_work *= np.float32(1.0 / math.sqrt(u2))
-            bq = bq_unit * eff_scale
-            rq_perp = math.sqrt(max(0.0, 1.0 - bq_unit * bq_unit)) * eff_scale
+        elif rdim < self.dim and q.shape[0] == rdim:
+            self.q_raw[:rdim] = q
+            self.q_raw[rdim:] = 0.0
+        elif q.shape[0] > self.dim and rdim == self.dim:
+            # Caller pre-padded to eff_dim while index natively holds raw_dim
+            self.q_raw[:] = q[: self.dim]
         else:
-            np.copyto(self.q_work, self.q_raw if self.metric == "mips" else self.q_unit)
-            bq = 0.0
-            rq_perp = 1.0
-
-        if self.sign_flip is not None:
-            self.q_work *= self.sign_flip
-
-        if len(self.block_plans) == 1:
-            _, m, p, Hm = self.block_plans[0]
-            _LIB.sph_fwht_batch_f32(self.q_work_ptr, m, p, 1)
-            if Hm is not None:
-                np.matmul(Hm, self.q_work.reshape(m, p), out=self.q_rot.reshape(m, p))
-            else:
-                np.copyto(self.q_rot, self.q_work)
-        else:
-            for idx_b, (off, m, p, Hm) in enumerate(self.block_plans):
-                blen = m * p
-                sb = self.sub_bufs[idx_b]
-                np.copyto(sb, self.q_work[off : off + blen])
-                _LIB.sph_fwht_batch_f32(self.sub_ptrs[idx_b], m, p, 1)
-                if Hm is not None:
-                    np.matmul(Hm, sb.reshape(m, p), out=self.q_rot[off : off + blen].reshape(m, p))
-                else:
-                    np.copyto(self.q_rot[off : off + blen], sb)
-            len1 = self.block_plans[0][1] * self.block_plans[0][2]
-            len2 = self.block_plans[1][1] * self.block_plans[1][2]
-            _apply_seam_butterfly_inplace(
-                self.q_rot.reshape(1, self.dim),
-                len1,
-                len2,
-                self.seed if self.use_sign_flip else 0,
-                inverse=False,
-            )
-        return bq, rq_perp
-
-
-def _prep_queries_batch(
-    queries: np.ndarray,
-    dim: int,
-    blocks: Tuple[Tuple[int, int], ...],
-    metric: str,
-    use_sign_flip: bool,
-    seed: int,
-    use_apl: bool,
-    mu_pole: Optional[np.ndarray],
-    need_1bit: bool,
-    n_threads: int = 8,
-):
-    Q = np.ascontiguousarray(queries, dtype=np.float32)
-    if Q.ndim == 1:
-        Q = Q[None, :]
-    if Q.ndim != 2 or Q.shape[1] != dim:
-        raise ValueError(f"Expected queries of shape (B, {dim}), got {Q.shape}")
-    if not np.all(np.isfinite(Q)):
-        raise ValueError("Queries contain NaN or Inf")
-    B = Q.shape[0]
-    if B == 0:
-        return Q, Q, None, np.zeros(0, dtype=np.float32), np.ones(0, dtype=np.float32)
-
-    q_norms = np.linalg.norm(Q, axis=1, keepdims=True)
-    zero_q = (q_norms.squeeze(1) < 1e-12)
-    q_safe = np.maximum(q_norms, 1e-12)
-    Q_unit = Q / q_safe
-    Q_unit[zero_q] = 0.0
-    Q_raw = Q if metric == "mips" else Q_unit
-    eff_scale = q_norms.squeeze(1) if metric == "mips" else np.ones(B, dtype=np.float32)
-    eff_scale = np.where(zero_q, 0.0, eff_scale).astype(np.float32)
-
-    if use_apl and mu_pole is not None:
-        bq_unit = np.clip(Q_unit @ mu_pole, -1.0, 1.0).astype(np.float32)
-        U = Q_unit - bq_unit[:, None] * mu_pole[None, :]
-        un = np.linalg.norm(U, axis=1, keepdims=True)
-        deg = (un.squeeze(1) < 1e-12) | zero_q
-        Q_in = U / np.maximum(un, 1e-12)
-        Q_in[deg] = 0.0
-        rq_perp = (np.sqrt(np.maximum(0.0, 1.0 - bq_unit * bq_unit)) * eff_scale).astype(np.float32)
-        rq_perp[deg] = 0.0
-        bq_arr = (bq_unit * eff_scale).astype(np.float32)
-        bq_arr[zero_q] = 0.0
-    else:
-        Q_in = Q_raw
-        bq_arr = np.zeros(B, dtype=np.float32)
-        rq_perp = np.where(zero_q, 0.0, 1.0).astype(np.float32)
-
-    Q_rot = paley2_transform_fast_cpp(Q_in, blocks, use_sign_flip=use_sign_flip, seed=seed, n_threads=n_threads)
-    Q_p1 = np.ascontiguousarray(np.packbits(Q_rot >= 0.0, axis=1)) if need_1bit else None
-    return np.ascontiguousarray(Q_rot, dtype=np.float32), np.ascontiguousarray(Q_raw, dtype=np.float32), Q_p1, np.ascontiguousarray(bq_arr), np.ascontiguousarray(rq_perp)
+            raise ValueError(f"Expected 1D query of length {self.dim}, got {q.shape}")
 
 
 class SphericalIndex:
     """
-    Zero-Training Spherical Paley-II 4-bit (8x) + optional 1-bit (31.7x) Flat/Cascade Vector Index.
+    Dataset-Free Spherical Paley-II 4-Bit Flat & 1b->4b->E8/FP16 Cascade Index (`SVDB3FLT`).
+    Supports any positive dimension (`auto_align_32`), 64-bit IDs, `remove_ids`, `allow_mask`,
+    `2v x 4q` batch Micro-GEMM, and zero-copy `mmap=True` loading.
     """
 
     def __init__(
@@ -641,281 +522,275 @@ class SphericalIndex:
         seed: int = 20261204,
         build_1bit: bool = False,
         use_apl: bool = False,
-        exact_int8_lsq: bool = False,
+        exact_int8_lsq: bool = True,
+        build_e8_residual: bool = False,
+        build_fp16_rerank: bool = False,
     ) -> None:
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._destroy_fn = _LIB.dot_sph_flat_destroy
         if metric not in ("cosine", "mips"):
             raise ValueError(f"Unsupported metric={metric!r}; expected 'cosine' or 'mips'")
         self.dim = int(dim)
-        if self.dim <= 0 or self.dim % 32 != 0:
-            raise ValueError(f"SIMD kernel requires positive dim divisible by 32, got {self.dim}")
+        if self.dim <= 0 or self.dim > MAX_SUPPORTED_DIM:
+            raise ValueError(f"dim must be in [1, {MAX_SUPPORTED_DIM}], got {self.dim}")
         self.metric = metric
-        self.blocks = decompose_paley2(self.dim)
-        self.m_core, self.p_pow2 = factorize_paley2(self.dim)
         self.use_sign_flip = bool(use_sign_flip)
         self.seed = int(seed)
         self.build_1bit = bool(build_1bit)
         self.use_apl = bool(use_apl)
         self.exact_int8_lsq = bool(exact_int8_lsq)
-
-        self._packed4_chunks: list[np.ndarray] = []
-        self._alpha4_chunks: list[np.ndarray] = []
-        self._beta_chunks: list[np.ndarray] = []
-        self._packed1_chunks: list[np.ndarray] = []
-        self._alpha1_chunks: list[np.ndarray] = []
+        self.build_e8_residual = bool(build_e8_residual)
+        self.build_fp16_rerank = bool(build_fp16_rerank)
+        self._has_custom_ids = False
         self._meta: list[Any] = []
 
-        self.packed4: Optional[np.ndarray] = None
-        self.alpha4: Optional[np.ndarray] = None
-        self.beta_apl: Optional[np.ndarray] = None
-        self.mu_pole: Optional[np.ndarray] = None
-        self.packed1: Optional[np.ndarray] = None
-        self.alpha1: Optional[np.ndarray] = None
-        self.mips_norm_scale: float = 1.0
-        self._mips_scale_set: bool = False
-        self._lut4 = np.ascontiguousarray(LLOYD_4BIT_I8_F32 if self.exact_int8_lsq else LLOYD_MAX_4BIT, dtype=np.float32)
+        flags = (
+            (DOT_SPH_FLAG_USE_APL if self.use_apl else 0)
+            | (DOT_SPH_FLAG_HAS_1BIT if self.build_1bit else 0)
+            | (DOT_SPH_FLAG_HAS_E8 if self.build_e8_residual else 0)
+            | (DOT_SPH_FLAG_HAS_FP16 if self.build_fp16_rerank else 0)
+            | (DOT_SPH_FLAG_MIPS if self.metric == "mips" else 0)
+        )
+        m_code = DOT_SPH_METRIC_MIPS if self.metric == "mips" else DOT_SPH_METRIC_COSINE
+        s_code = DOT_SPH_SIGN_SPLITMIX64 if self.use_sign_flip else DOT_SPH_SIGN_NONE
+
+        h = ctypes.c_void_p()
+        rc = _LIB.dot_sph_flat_create(
+            self.dim, m_code, flags, ctypes.c_uint32(self.seed & 0xFFFFFFFF), s_code, ctypes.byref(h)
+        )
+        _check_status(rc, "dot_sph_flat_create")
+        self._handle = h
+        self.eff_dim = int(_LIB.dot_sph_flat_eff_dim(h))
+        self.blocks = decompose_paley2(self.eff_dim)
+        self.m_core, self.p_pow2 = factorize_paley2(self.eff_dim)
+
+    def __del__(self) -> None:
+        h = getattr(self, "_handle", None)
+        destroy = getattr(self, "_destroy_fn", None)
+        if h and destroy is not None:
+            destroy(h)
+            self._handle = None
 
     @property
     def ntotal(self) -> int:
-        if self.packed4 is not None:
-            return int(self.packed4.shape[0])
-        return sum(c.shape[0] for c in self._packed4_chunks)
+        return int(_LIB.dot_sph_flat_ntotal(self._handle)) if self._handle else 0
+
+    @property
+    def is_readonly(self) -> bool:
+        return bool(_LIB.dot_sph_flat_is_readonly(self._handle)) if self._handle else False
+
+    @property
+    def ram_bytes(self) -> int:
+        return int(_LIB.dot_sph_flat_ram_bytes(self._handle)) if self._handle else 0
 
     @property
     def ram_bytes_4bit(self) -> int:
-        self._consolidate()
-        if self.packed4 is None or self.alpha4 is None:
+        n = self.ntotal
+        if n <= 0:
             return 0
-        total = int(self.packed4.nbytes + self.alpha4.nbytes)
-        if self.use_apl and self.beta_apl is not None:
-            total += int(self.beta_apl.nbytes)
-        return total
+        return n * (self.eff_dim // 2 + 2 + (2 if self.use_apl else 0))
 
     @property
     def ram_bytes_1bit(self) -> int:
-        self._consolidate()
-        if self.packed1 is None or self.alpha1 is None:
+        n = self.ntotal
+        if n <= 0 or not self.build_1bit:
             return 0
-        return int(self.packed1.nbytes + self.alpha1.nbytes)
+        return n * (self.eff_dim // 8 + 2)
 
-    def add(self, vectors: np.ndarray, metadata: Optional[List[Any]] = None, chunk_size: int = 32768, n_threads: int = 8) -> None:
+    def _raw_views(self):
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+        u16p = ctypes.POINTER(ctypes.c_uint16)
+        p4, a4, b4, p1, a1 = u8p(), u16p(), u16p(), u8p(), u16p()
+        n = self.ntotal
+        if not self._handle or n <= 0:
+            return None, None, None, None, None
+        _check_status(
+            _LIB.dot_sph_flat_raw_buffers(
+                self._handle, ctypes.byref(p4), ctypes.byref(a4), ctypes.byref(b4), ctypes.byref(p1), ctypes.byref(a1)
+            ),
+            "dot_sph_flat_raw_buffers",
+        )
+        zc = self.is_readonly  # zero-copy on immutable mmap views; read-only snapshot on mutable RAM vectors
+        v_p4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(p4, shape=(n, self.eff_dim // 2)) if bool(p4) else None, self, zc)
+        v_a4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(a4, shape=(n,)).view(np.float16) if bool(a4) else None, self, zc)
+        v_b4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(b4, shape=(n,)).view(np.float16) if bool(b4) else None, self, zc)
+        v_p1 = _wrap_raw_buffer_view(np.ctypeslib.as_array(p1, shape=(n, self.eff_dim // 8)) if bool(p1) else None, self, zc)
+        v_a1 = _wrap_raw_buffer_view(np.ctypeslib.as_array(a1, shape=(n,)).view(np.float16) if bool(a1) else None, self, zc)
+        return v_p4, v_a4, v_b4, v_p1, v_a1
+
+    @property
+    def packed4(self) -> Optional[np.ndarray]:
+        return self._raw_views()[0]
+
+    @property
+    def alpha4(self) -> Optional[np.ndarray]:
+        return self._raw_views()[1]
+
+    @property
+    def beta_apl(self) -> Optional[np.ndarray]:
+        return self._raw_views()[2]
+
+    @property
+    def packed1(self) -> Optional[np.ndarray]:
+        return self._raw_views()[3]
+
+    @property
+    def alpha1(self) -> Optional[np.ndarray]:
+        return self._raw_views()[4]
+
+    def add(
+        self,
+        vectors: np.ndarray,
+        metadata: Optional[List[Any]] = None,
+        chunk_size: int = 32768,
+        n_threads: int = 8,
+        ids: Optional[Iterable[int] | np.ndarray] = None,
+    ) -> None:
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
-        X = np.ascontiguousarray(vectors, dtype=np.float32)
-        if X.ndim == 1:
-            X = X[None, :]
-        if X.ndim != 2 or X.shape[1] != self.dim:
-            raise ValueError(f"Expected 2D array of shape (N, {self.dim}), got {X.shape}")
+        X = _validate_matrix(vectors, self.dim, allow_empty=True)
         if X.shape[0] == 0:
             return
-        if not np.all(np.isfinite(X)):
-            raise ValueError("Input vectors contain NaN or Inf")
         if metadata is not None and len(metadata) != X.shape[0]:
             raise ValueError(f"metadata length {len(metadata)} != vectors count {X.shape[0]}")
+        id_arr = _validate_ext_ids(ids, X.shape[0])
 
-        if self.use_apl and self.mu_pole is None:
-            self.mu_pole = _compute_apl_pole(X, self.dim)
-        if self.metric == "mips" and not self._mips_scale_set:
-            self.mips_norm_scale = _compute_mips_norm_scale(X)
-            self._mips_scale_set = True
-
-        if self.packed4 is not None:
-            self._packed4_chunks.append(self.packed4)
-            self._alpha4_chunks.append(self.alpha4)
-            self.packed4 = None
-            self.alpha4 = None
-            if self.use_apl and self.beta_apl is not None:
-                self._beta_chunks.append(self.beta_apl)
-                self.beta_apl = None
-            if self.build_1bit and self.packed1 is not None:
-                self._packed1_chunks.append(self.packed1)
-                self._alpha1_chunks.append(self.alpha1)
-                self.packed1 = None
-                self.alpha1 = None
-
+        f32p = ctypes.POINTER(ctypes.c_float)
+        i64p = ctypes.POINTER(ctypes.c_int64)
         for i0 in range(0, X.shape[0], chunk_size):
-            Xc = X[i0 : i0 + chunk_size]
-            _, p4, a4_u16, b_u16, p1, a1_u16, _, _, _ = _encode_chunk_cpp(
-                Xc, self.blocks, self.metric, self.use_sign_flip, self.seed,
-                self.use_apl, self.mu_pole, self._lut4, self.build_1bit,
-                False, False, n_threads=n_threads, mips_norm_scale=self.mips_norm_scale,
+            Xc = np.ascontiguousarray(X[i0 : i0 + chunk_size], dtype=np.float32)
+            ic = np.ascontiguousarray(id_arr[i0 : i0 + chunk_size]) if id_arr is not None else None
+            rc = _LIB.dot_sph_flat_add(
+                self._handle,
+                Xc.ctypes.data_as(f32p),
+                ic.ctypes.data_as(i64p) if ic is not None else i64p(),
+                Xc.shape[0],
+                int(n_threads),
             )
-            self._packed4_chunks.append(p4)
-            self._alpha4_chunks.append(a4_u16.view(np.float16))
-            if self.use_apl and b_u16 is not None:
-                self._beta_chunks.append(b_u16.view(np.float16))
-            if self.build_1bit and p1 is not None and a1_u16 is not None:
-                self._packed1_chunks.append(p1)
-                self._alpha1_chunks.append(a1_u16.view(np.float16))
-
+            _check_status(rc, "dot_sph_flat_add")
+            if id_arr is not None:
+                self._has_custom_ids = True
         if metadata is not None:
             self._meta.extend(metadata)
 
-    def _consolidate(self) -> None:
-        if self.packed4 is None and self._packed4_chunks:
-            self.packed4 = np.ascontiguousarray(np.concatenate(self._packed4_chunks, axis=0))
-            self.alpha4 = np.ascontiguousarray(np.concatenate(self._alpha4_chunks, axis=0), dtype=np.float16)
-            self._packed4_chunks.clear()
-            self._alpha4_chunks.clear()
-            if self.use_apl and self._beta_chunks:
-                self.beta_apl = np.ascontiguousarray(np.concatenate(self._beta_chunks, axis=0), dtype=np.float16)
-                self._beta_chunks.clear()
-            if self.build_1bit and self._packed1_chunks:
-                self.packed1 = np.ascontiguousarray(np.concatenate(self._packed1_chunks, axis=0))
-                self.alpha1 = np.ascontiguousarray(np.concatenate(self._alpha1_chunks, axis=0), dtype=np.float16)
-                self._packed1_chunks.clear()
-                self._alpha1_chunks.clear()
-
-    def _prep_query_ext(self, query: np.ndarray) -> Tuple[np.ndarray, float, float]:
-        q1 = _validate_single_query(query, self.dim)
-        Q_rot, _, _, bq, rq = _prep_queries_batch(
-            q1, self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, False, n_threads=1,
+    def remove_ids(self, ids: Iterable[int] | np.ndarray) -> int:
+        arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64).ravel())
+        if arr.size == 0:
+            return 0
+        removed = ctypes.c_int32(0)
+        rc = _LIB.dot_sph_flat_remove_ids(
+            self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), arr.size, ctypes.byref(removed)
         )
-        return Q_rot[0], float(bq[0]), float(rq[0])
+        _check_status(rc, "dot_sph_flat_remove_ids")
+        return int(removed.value)
 
-    def _prep_query(self, query: np.ndarray) -> np.ndarray:
-        q_rot, _, _ = self._prep_query_ext(query)
-        return q_rot
-
-    def search(self, query: np.ndarray, top_k: int = 10, n_threads: int = 8) -> Tuple[np.ndarray, np.ndarray]:
+    def search(
+        self,
+        query: np.ndarray,
+        top_k: int = 10,
+        n_threads: int = 8,
+        rerank_k: int = 0,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
         q1 = _validate_single_query(query, self.dim)
-        self._consolidate()
-        if self.packed4 is None or self.alpha4 is None or self.packed4.shape[0] == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-        q_rot, bq, rq_perp = self._prep_query_ext(q1)
-        N = self.packed4.shape[0]
+        N = self.ntotal
+        if N == 0:
+            return _format_output_ids(np.empty(0, dtype=np.int64), self._has_custom_ids), np.empty(0, dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty(k, dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty(k, dtype=np.int64)
         out_sc = np.empty(k, dtype=np.float32)
-        beta_ptr = (
-            self.beta_apl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
-            if (self.use_apl and self.beta_apl is not None)
-            else ctypes.POINTER(ctypes.c_uint16)()
-        )
-        _LIB.sph4_search_apl_neon(
-            self.packed4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.alpha4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            beta_ptr,
-            ctypes.c_float(bq),
-            ctypes.c_float(rq_perp),
-            N,
-            self.dim,
-            q_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        rc = _LIB.dot_sph_flat_search(
+            self._handle,
+            q1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            1,
             k,
+            0,
+            int(rerank_k),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_flat_search")
+        valid = np.isfinite(out_sc)
+        if not np.all(valid):
+            out_ids = out_ids[valid]
+            out_sc = out_sc[valid]
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
-    def search_batch(self, queries: np.ndarray, top_k: int = 10, n_threads: int = 8) -> Tuple[np.ndarray, np.ndarray]:
+    def search_batch(
+        self,
+        queries: np.ndarray,
+        top_k: int = 10,
+        n_threads: int = 8,
+        rerank_k: int = 0,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
-        self._consolidate()
-        Q = np.ascontiguousarray(queries, dtype=np.float32)
-        if Q.ndim == 1:
-            Q = Q[None, :]
-        if Q.ndim != 2 or Q.shape[1] != self.dim:
-            raise ValueError(f"Expected queries of shape (B, {self.dim}), got {Q.shape}")
-        if not np.all(np.isfinite(Q)):
-            raise ValueError("Query batch contains NaN or Inf")
+        Q = _validate_matrix(queries, self.dim, allow_empty=True)
         B = Q.shape[0]
-        if self.packed4 is None or self.alpha4 is None or self.packed4.shape[0] == 0 or B == 0:
-            return np.empty((B, 0), dtype=np.int32), np.empty((B, 0), dtype=np.float32)
-        N = self.packed4.shape[0]
+        N = self.ntotal
+        if N == 0 or B == 0:
+            return _format_output_ids(np.empty((B, 0), dtype=np.int64), self._has_custom_ids), np.empty((B, 0), dtype=np.float32)
         k = min(int(top_k), N)
-        if self.use_apl and self.beta_apl is not None:
-            Q_rot, _, _, bq_arr, rq_arr = _prep_queries_batch(
-                Q, self.dim, self.blocks, self.metric, self.use_sign_flip,
-                self.seed, True, self.mu_pole, False, n_threads=n_threads,
-            )
-            out_idx = np.empty((B, k), dtype=np.int32)
-            out_sc = np.empty((B, k), dtype=np.float32)
-            p4_ptr = self.packed4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-            a4_ptr = self.alpha4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
-            b_ptr = self.beta_apl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
-            for b in range(B):
-                _LIB.sph4_search_apl_neon(
-                    p4_ptr,
-                    a4_ptr,
-                    b_ptr,
-                    ctypes.c_float(float(bq_arr[b])),
-                    ctypes.c_float(float(rq_arr[b])),
-                    N,
-                    self.dim,
-                    Q_rot[b].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    k,
-                    int(n_threads),
-                    out_idx[b].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                    out_sc[b].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                )
-            if self.metric == "mips" and self.mips_norm_scale != 1.0:
-                out_sc *= np.float32(self.mips_norm_scale)
-            return out_idx, out_sc
-
-        Q_rot, _, _, _, _ = _prep_queries_batch(
-            Q, self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, False, None, False, n_threads=n_threads,
-        )
-        out_idx = np.empty((B, k), dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty((B, k), dtype=np.int64)
         out_sc = np.empty((B, k), dtype=np.float32)
-        _LIB.sph4_search_batch_neon(
-            self.packed4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.alpha4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            N,
-            self.dim,
-            Q_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        rc = _LIB.dot_sph_flat_search(
+            self._handle,
+            Q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             B,
             k,
+            0,
+            int(rerank_k),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_flat_search_batch")
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
-    def search_1bit(self, query: np.ndarray, top_k: int = 100, n_threads: int = 8) -> Tuple[np.ndarray, np.ndarray]:
+    def search_1bit(
+        self,
+        query: np.ndarray,
+        top_k: int = 100,
+        n_threads: int = 8,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
         if not self.build_1bit:
             raise ValueError("Index was built with build_1bit=False")
         q1 = _validate_single_query(query, self.dim)
-        self._consolidate()
-        if self.packed1 is None or self.alpha1 is None or self.packed1.shape[0] == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-        q_rot, bq, rq_perp = self._prep_query_ext(q1)
-        q_p1 = np.ascontiguousarray(np.packbits(q_rot >= 0.0))
-        N = self.packed1.shape[0]
+        N = self.ntotal
+        if N == 0:
+            return _format_output_ids(np.empty(0, dtype=np.int64), self._has_custom_ids), np.empty(0, dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty(k, dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty(k, dtype=np.int64)
         out_sc = np.empty(k, dtype=np.float32)
-        beta_ptr = (
-            self.beta_apl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
-            if (self.use_apl and self.beta_apl is not None)
-            else ctypes.POINTER(ctypes.c_uint16)()
-        )
-        _LIB.sph1_shortlist_apl_neon(
-            self.packed1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.alpha1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            beta_ptr,
-            ctypes.c_float(bq),
-            ctypes.c_float(rq_perp),
-            N,
-            self.dim,
-            q_p1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        rc = _LIB.dot_sph_flat_search_1bit(
+            self._handle,
+            q1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             k,
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_flat_search_1bit")
+        valid = np.isfinite(out_sc)
+        if not np.all(valid):
+            out_ids, out_sc = out_ids[valid], out_sc[valid]
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
     def search_cascade(
         self,
@@ -923,130 +798,103 @@ class SphericalIndex:
         shortlist_m: int = 1000,
         top_k: int = 10,
         n_threads: int = 8,
+        rerank_k: int = 0,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0 or shortlist_m <= 0:
             raise ValueError(f"top_k ({top_k}) and shortlist_m ({shortlist_m}) must be > 0")
         if not self.build_1bit:
             raise ValueError("Index was built with build_1bit=False")
         q1 = _validate_single_query(query, self.dim)
-        self._consolidate()
-        if self.packed1 is None or self.packed4 is None or self.packed4.shape[0] == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-        q_rot, bq, rq_perp = self._prep_query_ext(q1)
-        q_p1 = np.ascontiguousarray(np.packbits(q_rot >= 0.0))
-        N = self.packed4.shape[0]
+        N = self.ntotal
+        if N == 0:
+            return _format_output_ids(np.empty(0, dtype=np.int64), self._has_custom_ids), np.empty(0, dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty(k, dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty(k, dtype=np.int64)
         out_sc = np.empty(k, dtype=np.float32)
-        beta_ptr = (
-            self.beta_apl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
-            if (self.use_apl and self.beta_apl is not None)
-            else ctypes.POINTER(ctypes.c_uint16)()
-        )
-        _LIB.sph1_to_sph4_cascade_apl_neon(
-            self.packed1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.alpha1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            self.packed4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.alpha4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            beta_ptr,
-            ctypes.c_float(bq),
-            ctypes.c_float(rq_perp),
-            N,
-            self.dim,
-            q_p1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            q_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            int(shortlist_m),
+        rc = _LIB.dot_sph_flat_search(
+            self._handle,
+            q1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            1,
             k,
+            int(shortlist_m),
+            int(rerank_k),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_flat_search_cascade")
+        valid = np.isfinite(out_sc)
+        if not np.all(valid):
+            out_ids, out_sc = out_ids[valid], out_sc[valid]
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
     def save(self, path: str | Path) -> None:
-        self._consolidate()
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
+        rc = _LIB.dot_sph_flat_save(self._handle, str(p / "flat_index.svdbflt").encode("utf-8"))
+        _check_status(rc, "dot_sph_flat_save")
         meta = {
-            "format": "DOT_SPHERICAL_VECDB_V2_2",
+            "format": "DOT_SPHERICAL_FLAT_SVDB3",
+            "version": __version__,
             "dim": self.dim,
+            "eff_dim": self.eff_dim,
             "metric": self.metric,
-            "paley2_core": self.m_core,
-            "pow2_factor": self.p_pow2,
-            "paley2_blocks": [list(b) for b in self.blocks],
             "use_sign_flip": self.use_sign_flip,
             "seed": self.seed,
             "ntotal": self.ntotal,
             "build_1bit": self.build_1bit,
             "use_apl": self.use_apl,
-            "exact_int8_lsq": self.exact_int8_lsq,
-            "mips_norm_scale": self.mips_norm_scale,
+            "build_e8_residual": self.build_e8_residual,
+            "build_fp16_rerank": self.build_fp16_rerank,
+            "has_custom_ids": self._has_custom_ids,
         }
         (p / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        if self.packed4 is not None:
-            np.save(p / "packed4.npy", self.packed4)
-            np.save(p / "alpha4_fp16.npy", self.alpha4)
-        if self.use_apl and self.beta_apl is not None and self.mu_pole is not None:
-            np.save(p / "beta_apl_fp16.npy", self.beta_apl)
-            np.save(p / "mu_pole_f32.npy", self.mu_pole)
-        if self.packed1 is not None:
-            np.save(p / "packed1.npy", self.packed1)
-            np.save(p / "alpha1_fp16.npy", self.alpha1)
         if self._meta:
             (p / "metadata.json").write_text(json.dumps(self._meta, ensure_ascii=False), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "SphericalIndex":
+    def load(cls, path: str | Path, mmap: bool = False, verify_crc: bool = True) -> "SphericalIndex":
         p = Path(path)
-        meta = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
-        idx = cls(
-            dim=meta["dim"],
-            metric=meta.get("metric", "cosine"),
-            use_sign_flip=meta["use_sign_flip"],
-            seed=meta["seed"],
-            build_1bit=meta.get("build_1bit", False),
-            use_apl=meta.get("use_apl", False),
-            exact_int8_lsq=meta.get("exact_int8_lsq", False),
-        )
-        idx.mips_norm_scale = float(meta.get("mips_norm_scale", 1.0))
-        idx._mips_scale_set = (int(meta.get("ntotal", 0)) > 0)
-        if (p / "packed4.npy").exists():
-            idx.packed4 = np.ascontiguousarray(np.load(p / "packed4.npy", allow_pickle=False), dtype=np.uint8)
-            idx.alpha4 = np.ascontiguousarray(np.load(p / "alpha4_fp16.npy", allow_pickle=False), dtype=np.float16)
-            if idx.packed4.ndim != 2 or idx.packed4.shape[1] != idx.dim // 2 or idx.alpha4.shape != (idx.packed4.shape[0],):
-                raise ValueError("Corrupted packed4/alpha4 shapes in SphericalIndex.load()")
-        N = idx.ntotal
-        if idx.use_apl and N > 0:
-            if not (p / "beta_apl_fp16.npy").exists() or not (p / "mu_pole_f32.npy").exists():
-                raise ValueError("Missing APL arrays (beta_apl_fp16.npy / mu_pole_f32.npy) in SphericalIndex.load()")
-            idx.beta_apl = np.ascontiguousarray(np.load(p / "beta_apl_fp16.npy", allow_pickle=False), dtype=np.float16)
-            idx.mu_pole = np.ascontiguousarray(np.load(p / "mu_pole_f32.npy", allow_pickle=False), dtype=np.float32)
-            if idx.beta_apl.shape != (N,) or idx.mu_pole.shape != (idx.dim,):
-                raise ValueError("Corrupted APL shapes in SphericalIndex.load()")
-        if idx.build_1bit and N > 0:
-            if not (p / "packed1.npy").exists() or not (p / "alpha1_fp16.npy").exists():
-                raise ValueError("Missing 1-bit arrays in SphericalIndex.load()")
-            idx.packed1 = np.ascontiguousarray(np.load(p / "packed1.npy", allow_pickle=False), dtype=np.uint8)
-            idx.alpha1 = np.ascontiguousarray(np.load(p / "alpha1_fp16.npy", allow_pickle=False), dtype=np.float16)
-            if idx.packed1.shape != (N, idx.dim // 8) or idx.alpha1.shape != (N,):
-                raise ValueError("Corrupted 1-bit shapes in SphericalIndex.load()")
-        if (p / "metadata.json").exists():
-            idx._meta = json.loads((p / "metadata.json").read_text(encoding="utf-8"))
-        return idx
+        bin_file = p / "flat_index.svdbflt"
+        meta = json.loads((p / "manifest.json").read_text(encoding="utf-8")) if (p / "manifest.json").exists() else {}
+        h = ctypes.c_void_p()
+        if mmap:
+            rc = _LIB.dot_sph_flat_view_mmap(str(bin_file).encode("utf-8"), 1 if verify_crc else 0, ctypes.byref(h))
+        else:
+            rc = _LIB.dot_sph_flat_load(str(bin_file).encode("utf-8"), ctypes.byref(h))
+        _check_status(rc, "SphericalIndex.load")
+
+        obj = cls.__new__(cls)
+        obj._destroy_fn = _LIB.dot_sph_flat_destroy
+        obj._handle = h
+        obj.dim = int(_LIB.dot_sph_flat_raw_dim(h))
+        obj.eff_dim = int(_LIB.dot_sph_flat_eff_dim(h))
+        fl = int(_LIB.dot_sph_flat_flags(h))
+        obj.metric = "mips" if (fl & DOT_SPH_FLAG_MIPS) else "cosine"
+        obj.blocks = decompose_paley2(obj.eff_dim)
+        obj.m_core, obj.p_pow2 = factorize_paley2(obj.eff_dim)
+        obj.use_apl = bool(fl & DOT_SPH_FLAG_USE_APL)
+        obj.build_1bit = bool(fl & DOT_SPH_FLAG_HAS_1BIT)
+        obj.build_e8_residual = bool(fl & DOT_SPH_FLAG_HAS_E8)
+        obj.build_fp16_rerank = bool(fl & DOT_SPH_FLAG_HAS_FP16)
+        obj.use_sign_flip = int(_LIB.dot_sph_flat_sign_mode(h)) != DOT_SPH_SIGN_NONE
+        obj.seed = int(_LIB.dot_sph_flat_seed(h))
+        obj.exact_int8_lsq = True
+        obj._has_custom_ids = bool(meta.get("has_custom_ids", False)) or bool(_LIB.dot_sph_flat_has_ext_ids(h))
+        obj._meta = json.loads((p / "metadata.json").read_text(encoding="utf-8")) if (p / "metadata.json").exists() else []
+        return obj
 
 
 class SphericalIVFIndex:
     """
-    Pure C++17 Multi-Probe Spherical IVF Index over 4-Bit Paley Type-II (`IVF-Paley4`).
-    Supports:
-      - TNR APL Cone Unwarping (`use_apl=True`, +2 bytes/vec -> +2.1% raw Recall@10)
-      - 1-bit Popcount intra-list prefiltering (`build_1bit=True`, `prefilter_1bit_m > 0`)
-      - Bridge 09 E_8-240 1.00-bit/dim orthogonal residual rerank (`build_e8_residual=True`, 0 raw vectors!)
-      - Optional FP16 exact top-R rerank (`build_fp16_rerank=True`)
-      - Zero-byte MIPS (`metric="mips"`) and bitwise-deterministic streaming `add()`
-      - Checksummed (FNV-1a 64-bit) single-directory persistence (`save()` / `load()`)
+    Pure C++17 Multi-Probe Spherical IVF Index (`SVDB3IVF`):
+      - Per-cluster `Local-APL` (`local_apl=True`, Theorem 3(a)(ii) Unbiased Scale + 0-byte E8 cancel)
+      - Dual-Mode Search Planner: Query-Major `dot4x_64` for `1q` + `List-Major 2v x 4q Micro-GEMM` for `batch`
+      - Streaming Auto-Train Buffer (`auto_train_threshold`), 64-bit IDs, tombstones, filters & `mmap=True`!
     """
 
     def __init__(
@@ -1055,144 +903,148 @@ class SphericalIVFIndex:
         nlist: int = 512,
         metric: str = "cosine",
         use_apl: bool = True,
+        local_apl: bool = True,
         build_1bit: bool = False,
         build_e8_residual: bool = False,
         build_fp16_rerank: bool = False,
         use_sign_flip: bool = True,
         seed: int = 20261204,
+        auto_train_threshold: int = 0,
     ) -> None:
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._destroy_fn = _LIB.dot_sph_ivf_destroy
         if metric not in ("cosine", "mips"):
             raise ValueError(f"Unsupported metric={metric!r}")
         self.dim = int(dim)
-        if self.dim <= 0 or self.dim % 32 != 0:
-            raise ValueError(f"dim must be a positive multiple of 32, got {self.dim}")
-        self.nlist = max(1, int(nlist))
+        if self.dim <= 0 or self.dim > MAX_SUPPORTED_DIM:
+            raise ValueError(f"dim must be in [1, {MAX_SUPPORTED_DIM}], got {self.dim}")
+        req_nlist = max(1, int(nlist))
         self.metric = metric
-        self.blocks = decompose_paley2(self.dim)
         self.use_apl = bool(use_apl)
+        self.local_apl = bool(use_apl and local_apl)
         self.build_1bit = bool(build_1bit)
         self.build_e8_residual = bool(build_e8_residual)
         self.build_fp16_rerank = bool(build_fp16_rerank)
         self.use_sign_flip = bool(use_sign_flip)
         self.seed = int(seed)
-        self.mu_pole: Optional[np.ndarray] = None
-        self.is_trained: bool = False
-        self.mips_norm_scale: float = 1.0
-        self._mips_scale_set: bool = False
-        self._lut4 = np.ascontiguousarray(LLOYD_4BIT_I8_F32, dtype=np.float32)
+        self.auto_train_threshold = int(auto_train_threshold)
+        self._has_custom_ids = False
 
         flags = (
-            (1 if self.use_apl else 0)
-            | (2 if self.build_1bit else 0)
-            | (4 if self.build_e8_residual else 0)
-            | (8 if self.build_fp16_rerank else 0)
-            | (16 if self.metric == "mips" else 0)
+            (DOT_SPH_FLAG_USE_APL if self.use_apl else 0)
+            | (DOT_SPH_FLAG_HAS_1BIT if self.build_1bit else 0)
+            | (DOT_SPH_FLAG_HAS_E8 if self.build_e8_residual else 0)
+            | (DOT_SPH_FLAG_HAS_FP16 if self.build_fp16_rerank else 0)
+            | (DOT_SPH_FLAG_MIPS if self.metric == "mips" else 0)
+            | (DOT_SPH_FLAG_LOCAL_APL if self.local_apl else 0)
         )
-        self._handle = _LIB.sph_ivf_create(self.dim, self.nlist, ctypes.c_uint32(flags))
-        if not self._handle:
-            raise RuntimeError("Failed to allocate native SphIvfIndex")
+        m_code = DOT_SPH_METRIC_MIPS if self.metric == "mips" else DOT_SPH_METRIC_COSINE
+        s_code = DOT_SPH_SIGN_SPLITMIX64 if self.use_sign_flip else DOT_SPH_SIGN_NONE
+
+        h = ctypes.c_void_p()
+        rc = _LIB.dot_sph_ivf_create(
+            self.dim, req_nlist, m_code, flags, ctypes.c_uint32(self.seed & 0xFFFFFFFF), s_code, ctypes.byref(h)
+        )
+        _check_status(rc, "dot_sph_ivf_create")
+        self._handle = h
+        self.eff_dim = int(_LIB.dot_sph_ivf_eff_dim(h))
+        self.blocks = decompose_paley2(self.eff_dim)
+        if self.auto_train_threshold > 0:
+            _check_status(
+                _LIB.dot_sph_ivf_set_auto_train_threshold(self._handle, self.auto_train_threshold),
+                "dot_sph_ivf_set_auto_train_threshold",
+            )
 
     def __del__(self) -> None:
         h = getattr(self, "_handle", None)
-        if h:
-            _LIB.sph_ivf_destroy(h)
+        destroy = getattr(self, "_destroy_fn", None)
+        if h and destroy is not None:
+            destroy(h)
             self._handle = None
 
     @property
     def ntotal(self) -> int:
-        return int(_LIB.sph_ivf_ntotal(self._handle)) if self._handle else 0
+        return int(_LIB.dot_sph_ivf_ntotal(self._handle)) if self._handle else 0
+
+    @property
+    def nlist(self) -> int:
+        return int(_LIB.dot_sph_ivf_nlist(self._handle)) if self._handle else 0
+
+    @property
+    def is_trained(self) -> bool:
+        return bool(_LIB.dot_sph_ivf_is_trained(self._handle)) if self._handle else False
+
+    @property
+    def is_readonly(self) -> bool:
+        return bool(_LIB.dot_sph_ivf_is_readonly(self._handle)) if self._handle else False
 
     @property
     def ram_bytes(self) -> int:
-        base = int(_LIB.sph_ivf_ram_bytes(self._handle)) if self._handle else 0
-        if self.mu_pole is not None:
-            base += int(self.mu_pole.nbytes)
-        return base
+        return int(_LIB.dot_sph_ivf_ram_bytes(self._handle)) if self._handle else 0
 
-    def train(self, vectors: np.ndarray, max_train: int = 32768, n_iters: int = 12, n_threads: int = 8) -> None:
+    def train(self, vectors: np.ndarray, max_train: int = 65536, n_iters: int = 12, n_threads: int = 8) -> None:
         if max_train <= 0 or n_iters <= 0:
             raise ValueError(f"max_train ({max_train}) and n_iters ({n_iters}) must be > 0")
-        X = np.ascontiguousarray(vectors, dtype=np.float32)
-        if X.ndim == 1:
-            X = X[None, :]
-        if X.ndim != 2 or X.shape[1] != self.dim or X.shape[0] == 0:
-            raise ValueError(f"Expected non-empty (N, {self.dim}) training array, got {X.shape}")
-        if not np.all(np.isfinite(X)):
-            raise ValueError("Training vectors contain NaN or Inf")
-        if self.use_apl and self.mu_pole is None:
-            self.mu_pole = _compute_apl_pole(X, self.dim)
-        if self.metric == "mips" and not self._mips_scale_set:
-            self.mips_norm_scale = _compute_mips_norm_scale(X)
-            self._mips_scale_set = True
+        X = _validate_matrix(vectors, self.dim, allow_empty=False)
         if X.shape[0] > max_train:
             rng = np.random.default_rng(self.seed)
-            X_sub = np.ascontiguousarray(X[rng.choice(X.shape[0], size=max_train, replace=False)])
-        else:
-            X_sub = X
-
-        norms = np.maximum(np.linalg.norm(X_sub, axis=1, keepdims=True), 1e-12)
-        Xn = X_sub / norms
-        if self.use_apl and self.mu_pole is not None:
-            bf = np.clip(Xn @ self.mu_pole, -1.0, 1.0)
-            U = Xn - bf[:, None] * self.mu_pole[None, :]
-            Xn = U / np.maximum(np.linalg.norm(U, axis=1, keepdims=True), 1e-12)
-        Y_train = paley2_transform_fast_cpp(Xn, self.blocks, use_sign_flip=self.use_sign_flip, seed=self.seed, n_threads=n_threads)
-        _LIB.sph_ivf_train(
+            X = np.ascontiguousarray(X[rng.choice(X.shape[0], size=max_train, replace=False)], dtype=np.float32)
+        rc = _LIB.dot_sph_ivf_train(
             self._handle,
-            Y_train.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            Y_train.shape[0],
+            X.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            X.shape[0],
             int(n_iters),
-            ctypes.c_uint32(self.seed & 0xFFFFFFFF),
             int(n_threads),
         )
-        if hasattr(_LIB, "sph_ivf_nlist"):
-            self.nlist = int(_LIB.sph_ivf_nlist(self._handle))
-        self.is_trained = True
+        _check_status(rc, "dot_sph_ivf_train")
 
-    def add(self, vectors: np.ndarray, chunk_size: int = 32768, n_threads: int = 8) -> None:
+    def flush(self, n_threads: int = 8) -> None:
+        rc = _LIB.dot_sph_ivf_flush(self._handle, int(n_threads))
+        _check_status(rc, "dot_sph_ivf_flush")
+
+    def add(
+        self,
+        vectors: np.ndarray,
+        chunk_size: int = 32768,
+        n_threads: int = 8,
+        ids: Optional[Iterable[int] | np.ndarray] = None,
+    ) -> None:
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
-        X = np.ascontiguousarray(vectors, dtype=np.float32)
-        if X.ndim == 1:
-            X = X[None, :]
-        if X.ndim != 2 or X.shape[1] != self.dim:
-            raise ValueError(f"Expected (N, {self.dim}) array, got {X.shape}")
+        X = _validate_matrix(vectors, self.dim, allow_empty=True)
         if X.shape[0] == 0:
             return
-        if not np.all(np.isfinite(X)):
-            raise ValueError("Input vectors contain NaN or Inf")
-        if not self.is_trained:
+        id_arr = _validate_ext_ids(ids, X.shape[0])
+
+        if not self.is_trained and self.auto_train_threshold <= 0:
             self.train(X, n_threads=n_threads)
-        elif self.metric == "mips" and not self._mips_scale_set:
-            self.mips_norm_scale = _compute_mips_norm_scale(X)
-            self._mips_scale_set = True
 
-        u8p = ctypes.POINTER(ctypes.c_uint8)
-        u16p = ctypes.POINTER(ctypes.c_uint16)
         f32p = ctypes.POINTER(ctypes.c_float)
-
+        i64p = ctypes.POINTER(ctypes.c_int64)
         for i0 in range(0, X.shape[0], chunk_size):
-            Xc = X[i0 : i0 + chunk_size]
-            Y, p4, a4, b_u16, p1, a1, e8c, e8a, fp16 = _encode_chunk_cpp(
-                Xc, self.blocks, self.metric, self.use_sign_flip, self.seed,
-                self.use_apl, self.mu_pole, self._lut4,
-                self.build_1bit, self.build_e8_residual, self.build_fp16_rerank,
-                n_threads=n_threads, mips_norm_scale=self.mips_norm_scale,
-            )
-            _LIB.sph_ivf_add_batch(
+            Xc = np.ascontiguousarray(X[i0 : i0 + chunk_size], dtype=np.float32)
+            ic = np.ascontiguousarray(id_arr[i0 : i0 + chunk_size]) if id_arr is not None else None
+            rc = _LIB.dot_sph_ivf_add(
                 self._handle,
-                Y.ctypes.data_as(f32p),
-                p4.ctypes.data_as(u8p),
-                a4.ctypes.data_as(u16p),
-                b_u16.ctypes.data_as(u16p) if b_u16 is not None else u16p(),
-                p1.ctypes.data_as(u8p) if p1 is not None else u8p(),
-                a1.ctypes.data_as(u16p) if a1 is not None else u16p(),
-                e8c.ctypes.data_as(u8p) if e8c is not None else u8p(),
-                e8a.ctypes.data_as(u16p) if e8a is not None else u16p(),
-                fp16.ctypes.data_as(u16p) if fp16 is not None else u16p(),
+                Xc.ctypes.data_as(f32p),
+                ic.ctypes.data_as(i64p) if ic is not None else i64p(),
                 Xc.shape[0],
                 int(n_threads),
             )
+            _check_status(rc, "dot_sph_ivf_add")
+            if id_arr is not None:
+                self._has_custom_ids = True
+
+    def remove_ids(self, ids: Iterable[int] | np.ndarray) -> int:
+        arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64).ravel())
+        if arr.size == 0:
+            return 0
+        removed = ctypes.c_int32(0)
+        rc = _LIB.dot_sph_ivf_remove_ids(
+            self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), arr.size, ctypes.byref(removed)
+        )
+        _check_status(rc, "dot_sph_ivf_remove_ids")
+        return int(removed.value)
 
     def search(
         self,
@@ -1202,48 +1054,42 @@ class SphericalIVFIndex:
         prefilter_1bit_m: int = 0,
         rerank_k: int = 0,
         n_threads: int = 8,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
         q1 = _validate_single_query(query, self.dim)
+        if not self.is_trained:
+            self.flush(n_threads=n_threads)
         N = self.ntotal
         if N == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-        need_1b = (prefilter_1bit_m > 0 and self.build_1bit)
-        Q_rot, Q_raw, Q_p1, bq, rq = _prep_queries_batch(
-            q1, self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, need_1b, n_threads=1,
-        )
+            return _format_output_ids(np.empty(0, dtype=np.int64), self._has_custom_ids), np.empty(0, dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty(k, dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty(k, dtype=np.int64)
         out_sc = np.empty(k, dtype=np.float32)
-        u8p = ctypes.POINTER(ctypes.c_uint8)
-        f32p = ctypes.POINTER(ctypes.c_float)
-        _LIB.sph_ivf_search(
+        rc = _LIB.dot_sph_ivf_search(
             self._handle,
-            Q_rot[0].ctypes.data_as(f32p),
-            Q_p1[0].ctypes.data_as(u8p) if Q_p1 is not None else u8p(),
-            Q_raw[0].ctypes.data_as(f32p) if self.build_fp16_rerank else f32p(),
-            ctypes.c_float(float(bq[0])),
-            ctypes.c_float(float(rq[0])),
-            int(nprobe),
+            q1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            1,
             k,
+            int(nprobe),
             int(prefilter_1bit_m),
             int(rerank_k),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_sc.ctypes.data_as(f32p),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_ivf_search")
+        valid = np.isfinite(out_sc)
+        if not np.all(valid):
+            out_ids, out_sc = out_ids[valid], out_sc[valid]
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
     def new_prepared_buffer(self, top_k: int = 10) -> _PreparedQueryBuffer:
-        """Create a reusable single-query scratch buffer (call outside tight search loops)."""
-        return _PreparedQueryBuffer(
-            self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, top_k=top_k,
-        )
+        return _PreparedQueryBuffer(self.dim, top_k=top_k)
 
     def run_prepared_query(
         self,
@@ -1254,43 +1100,45 @@ class SphericalIVFIndex:
         rerank_k: int = 0,
         n_threads: int = 1,
     ) -> int:
-        """Execute full query transform + IVF-Paley4 search into `buf.out_idx[:k]`."""
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
+        if not np.all(np.isfinite(buf.q_raw)):
+            raise ValueError("Query contains NaN or Inf")
+        if not self.is_trained:
+            self.flush(n_threads=n_threads)
         N = self.ntotal
         if N == 0:
             return 0
         k = min(int(top_k), N)
         buf.ensure_top_k(k)
-        bq, rq_perp = buf.compute_rotated_query(validate_finite=True)
-        need_1b = (prefilter_1bit_m > 0 and self.build_1bit)
-        if need_1b:
-            np.copyto(buf.q_p1, np.packbits(buf.q_rot >= 0.0))
-        u8p = ctypes.POINTER(ctypes.c_uint8)
-        f32p = ctypes.POINTER(ctypes.c_float)
-        q_rerank_ptr = (
-            (buf.q_raw_ptr if self.metric == "mips" else buf.q_unit_ptr)
-            if self.build_fp16_rerank
-            else f32p()
-        )
-        _LIB.sph_ivf_search(
+        rc = _LIB.dot_sph_ivf_search(
             self._handle,
-            buf.q_rot_ptr,
-            buf.q_p1_ptr if need_1b else u8p(),
-            q_rerank_ptr,
-            ctypes.c_float(float(bq)),
-            ctypes.c_float(float(rq_perp)),
-            int(nprobe),
+            buf.q_raw_ptr,
+            1,
             k,
+            int(nprobe),
             int(prefilter_1bit_m),
             int(rerank_k),
+            ctypes.POINTER(ctypes.c_uint64)(),
+            0,
             int(n_threads),
-            buf.out_idx_ptr,
+            buf.out_ids64_ptr,
             buf.out_sc_ptr,
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            buf.out_sc[:k] *= np.float32(self.mips_norm_scale)
-        return k
+        _check_status(rc, "dot_sph_ivf_search_prepared")
+        k_valid = int(np.count_nonzero(np.isfinite(buf.out_sc[:k])))
+        buf.k_eff = k_valid
+        buf.has_custom_ids = self._has_custom_ids
+        if not self._has_custom_ids:
+            buf.out_idx[:k_valid] = buf.out_ids64[:k_valid]
+        else:
+            i32_min, i32_max = np.iinfo(np.int32).min, np.iinfo(np.int32).max
+            sub = buf.out_ids64[:k_valid]
+            if np.all((sub >= i32_min) & (sub <= i32_max)):
+                buf.out_idx[:k_valid] = sub
+            else:
+                buf.out_idx[:k_valid] = -1
+        return k_valid
 
     def search_batch(
         self,
@@ -1300,58 +1148,53 @@ class SphericalIVFIndex:
         prefilter_1bit_m: int = 0,
         rerank_k: int = 0,
         n_threads: int = 8,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
-        need_1b = (prefilter_1bit_m > 0 and self.build_1bit)
-        Q_rot, Q_raw, Q_p1, bq, rq = _prep_queries_batch(
-            queries, self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, need_1b, n_threads=n_threads,
-        )
-        B = Q_rot.shape[0]
+        Q = _validate_matrix(queries, self.dim, allow_empty=True)
+        B = Q.shape[0]
+        if not self.is_trained:
+            self.flush(n_threads=n_threads)
         N = self.ntotal
         if N == 0 or B == 0:
-            return np.empty((B, 0), dtype=np.int32), np.empty((B, 0), dtype=np.float32)
+            return _format_output_ids(np.empty((B, 0), dtype=np.int64), self._has_custom_ids), np.empty((B, 0), dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty((B, k), dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty((B, k), dtype=np.int64)
         out_sc = np.empty((B, k), dtype=np.float32)
-        u8p = ctypes.POINTER(ctypes.c_uint8)
-        f32p = ctypes.POINTER(ctypes.c_float)
-        _LIB.sph_ivf_search_batch(
+        rc = _LIB.dot_sph_ivf_search(
             self._handle,
-            Q_rot.ctypes.data_as(f32p),
-            Q_p1.ctypes.data_as(u8p) if Q_p1 is not None else u8p(),
-            Q_raw.ctypes.data_as(f32p) if self.build_fp16_rerank else f32p(),
-            bq.ctypes.data_as(f32p),
-            rq.ctypes.data_as(f32p),
+            Q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             B,
-            int(nprobe),
             k,
+            int(nprobe),
             int(prefilter_1bit_m),
             int(rerank_k),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_sc.ctypes.data_as(f32p),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_ivf_search_batch")
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
     def save(self, path: str | Path) -> None:
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
         bin_path = str(p / "ivf_index.svdbivf").encode("utf-8")
-        rc = _LIB.sph_ivf_save(self._handle, bin_path)
-        if rc != 0:
-            raise IOError(f"sph_ivf_save failed with error code {rc}")
-        if hasattr(_LIB, "sph_ivf_nlist"):
-            self.nlist = int(_LIB.sph_ivf_nlist(self._handle))
+        rc = _LIB.dot_sph_ivf_save(self._handle, bin_path)
+        _check_status(rc, "dot_sph_ivf_save")
         meta = {
-            "format": "DOT_SPHERICAL_IVF_V3",
+            "format": "DOT_SPHERICAL_IVF_SVDB3",
+            "version": __version__,
             "dim": self.dim,
+            "eff_dim": self.eff_dim,
             "nlist": self.nlist,
             "metric": self.metric,
             "use_apl": self.use_apl,
+            "local_apl": self.local_apl,
             "build_1bit": self.build_1bit,
             "build_e8_residual": self.build_e8_residual,
             "build_fp16_rerank": self.build_fp16_rerank,
@@ -1359,55 +1202,49 @@ class SphericalIVFIndex:
             "seed": self.seed,
             "is_trained": self.is_trained,
             "ntotal": self.ntotal,
-            "mips_norm_scale": self.mips_norm_scale,
+            "has_custom_ids": self._has_custom_ids,
         }
         (p / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        if self.mu_pole is not None:
-            np.save(p / "mu_pole_f32.npy", self.mu_pole)
 
     @classmethod
-    def load(cls, path: str | Path) -> "SphericalIVFIndex":
+    def load(cls, path: str | Path, mmap: bool = False, verify_crc: bool = True) -> "SphericalIVFIndex":
         p = Path(path)
-        meta = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
+        bin_file = p / "ivf_index.svdbivf"
+        meta = json.loads((p / "manifest.json").read_text(encoding="utf-8")) if (p / "manifest.json").exists() else {}
+        h = ctypes.c_void_p()
+        if mmap:
+            rc = _LIB.dot_sph_ivf_view_mmap(str(bin_file).encode("utf-8"), 1 if verify_crc else 0, ctypes.byref(h))
+        else:
+            rc = _LIB.dot_sph_ivf_load(str(bin_file).encode("utf-8"), ctypes.byref(h))
+        _check_status(rc, "SphericalIVFIndex.load")
+
         obj = cls.__new__(cls)
-        obj._handle = None
-        obj.dim = int(meta["dim"])
-        obj.nlist = int(meta["nlist"])
-        obj.metric = meta.get("metric", "cosine")
-        obj.blocks = decompose_paley2(obj.dim)
-        obj.use_apl = bool(meta.get("use_apl", True))
-        obj.build_1bit = bool(meta.get("build_1bit", False))
-        obj.build_e8_residual = bool(meta.get("build_e8_residual", False))
-        obj.build_fp16_rerank = bool(meta.get("build_fp16_rerank", False))
-        obj.use_sign_flip = bool(meta.get("use_sign_flip", True))
-        obj.seed = int(meta.get("seed", 20261204))
-        obj.is_trained = bool(meta.get("is_trained", True))
-        obj.mips_norm_scale = float(meta.get("mips_norm_scale", 1.0))
-        obj._mips_scale_set = obj.is_trained
-        obj._lut4 = np.ascontiguousarray(LLOYD_4BIT_I8_F32, dtype=np.float32)
-        obj.mu_pole = (
-            np.ascontiguousarray(np.load(p / "mu_pole_f32.npy", allow_pickle=False), dtype=np.float32)
-            if (p / "mu_pole_f32.npy").exists()
-            else None
-        )
-        err = ctypes.c_int32(-1)
-        h = _LIB.sph_ivf_load(str(p / "ivf_index.svdbivf").encode("utf-8"), ctypes.byref(err))
-        if not h or err.value != 0:
-            raise ValueError(f"Failed to load SphIvfIndex (error={err.value}; -2=checksum, -3=corrupt structure)")
+        obj._destroy_fn = _LIB.dot_sph_ivf_destroy
         obj._handle = h
-        if hasattr(_LIB, "sph_ivf_nlist"):
-            obj.nlist = int(_LIB.sph_ivf_nlist(h))
-        if obj.use_apl and obj.ntotal > 0 and (obj.mu_pole is None or obj.mu_pole.shape != (obj.dim,)):
-            raise ValueError("Missing or mismatched mu_pole_f32.npy for APL IVF index")
+        obj.dim = int(_LIB.dot_sph_ivf_raw_dim(h))
+        obj.eff_dim = int(_LIB.dot_sph_ivf_eff_dim(h))
+        fl = int(_LIB.dot_sph_ivf_flags(h))
+        obj.metric = "mips" if (fl & DOT_SPH_FLAG_MIPS) else "cosine"
+        obj.blocks = decompose_paley2(obj.eff_dim)
+        obj.use_apl = bool(fl & DOT_SPH_FLAG_USE_APL)
+        obj.local_apl = bool(fl & DOT_SPH_FLAG_LOCAL_APL)
+        obj.build_1bit = bool(fl & DOT_SPH_FLAG_HAS_1BIT)
+        obj.build_e8_residual = bool(fl & DOT_SPH_FLAG_HAS_E8)
+        obj.build_fp16_rerank = bool(fl & DOT_SPH_FLAG_HAS_FP16)
+        obj.use_sign_flip = int(_LIB.dot_sph_ivf_sign_mode(h)) != DOT_SPH_SIGN_NONE
+        obj.seed = int(_LIB.dot_sph_ivf_seed(h))
+        obj.auto_train_threshold = 0
+        obj._has_custom_ids = bool(meta.get("has_custom_ids", False)) or bool(_LIB.dot_sph_ivf_has_ext_ids(h))
         return obj
 
 
 class SphericalHNSWIndex:
     """
-    Pure C++17 Zero-Unpack HNSW Proximity Graph over 4-Bit Paley Type-II (`HNSW-Paley4`).
-    Builds and searches the multi-layer graph 100% directly on packed 4-bit Paley-II codes
-    using hardware `dot_sph4_i8` SIMD (ZERO FP32 vectors in RAM during build or search!).
-    At M=12 on 1M x 1536d, total RAM is only ~835 MiB (vs 5,859 MiB FP32 = 7.0x smaller!).
+    Pure C++17 Zero-Unpack 4-Bit HNSW Proximity Graph (`SVDB3HNS`):
+      - 0 FP32 vectors in RAM during construction or search (Patent Claim 9)
+      - Provable 100% Strong Directed Layer-0 Connectivity (`Proposition 2(b)(i)+(ii)`)
+      - Bridge-Node Filter Traversal (`allow_mask`) + `<2%` Selectivity SIMD Fallback
+      - Thread-safe (`std::shared_mutex`), 64-bit IDs, tombstones, and `mmap=True`!
     """
 
     def __init__(
@@ -1422,92 +1259,111 @@ class SphericalHNSWIndex:
         use_sign_flip: bool = True,
         seed: int = 20261204,
     ) -> None:
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._destroy_fn = _LIB.dot_sph_hnsw_destroy
         if metric not in ("cosine", "mips"):
             raise ValueError(f"Unsupported metric={metric!r}")
         self.dim = int(dim)
-        if self.dim <= 0 or self.dim % 32 != 0:
-            raise ValueError(f"dim must be a positive multiple of 32, got {self.dim}")
+        if self.dim <= 0 or self.dim > MAX_SUPPORTED_DIM:
+            raise ValueError(f"dim must be in [1, {MAX_SUPPORTED_DIM}], got {self.dim}")
         self.M = max(4, min(64, int(M)))
         self.ef_construction = max(16, int(ef_construction))
         self.metric = metric
-        self.blocks = decompose_paley2(self.dim)
         self.use_apl = bool(use_apl)
         self.build_e8_residual = bool(build_e8_residual)
         self.build_fp16_rerank = bool(build_fp16_rerank)
         self.use_sign_flip = bool(use_sign_flip)
         self.seed = int(seed)
-        self.mu_pole: Optional[np.ndarray] = None
-        self.mips_norm_scale: float = 1.0
-        self._mips_scale_set: bool = False
-        self._lut4 = np.ascontiguousarray(LLOYD_4BIT_I8_F32, dtype=np.float32)
+        self._has_custom_ids = False
 
         flags = (
-            (1 if self.use_apl else 0)
-            | (4 if self.build_e8_residual else 0)
-            | (8 if self.build_fp16_rerank else 0)
-            | (16 if self.metric == "mips" else 0)
+            (DOT_SPH_FLAG_USE_APL if self.use_apl else 0)
+            | (DOT_SPH_FLAG_HAS_E8 if self.build_e8_residual else 0)
+            | (DOT_SPH_FLAG_HAS_FP16 if self.build_fp16_rerank else 0)
+            | (DOT_SPH_FLAG_MIPS if self.metric == "mips" else 0)
         )
-        self._handle = _LIB.sph_hnsw_create(self.dim, self.M, self.ef_construction, ctypes.c_uint32(flags))
-        if not self._handle:
-            raise RuntimeError("Failed to allocate native SphHnswIndex")
+        m_code = DOT_SPH_METRIC_MIPS if self.metric == "mips" else DOT_SPH_METRIC_COSINE
+        s_code = DOT_SPH_SIGN_SPLITMIX64 if self.use_sign_flip else DOT_SPH_SIGN_NONE
+
+        h = ctypes.c_void_p()
+        rc = _LIB.dot_sph_hnsw_create(
+            self.dim,
+            self.M,
+            self.ef_construction,
+            m_code,
+            flags,
+            ctypes.c_uint32(self.seed & 0xFFFFFFFF),
+            s_code,
+            ctypes.byref(h),
+        )
+        _check_status(rc, "dot_sph_hnsw_create")
+        self._handle = h
+        self.eff_dim = int(_LIB.dot_sph_hnsw_eff_dim(h))
+        self.blocks = decompose_paley2(self.eff_dim)
 
     def __del__(self) -> None:
         h = getattr(self, "_handle", None)
-        if h:
-            _LIB.sph_hnsw_destroy(h)
+        destroy = getattr(self, "_destroy_fn", None)
+        if h and destroy is not None:
+            destroy(h)
             self._handle = None
 
     @property
     def ntotal(self) -> int:
-        return int(_LIB.sph_hnsw_ntotal(self._handle)) if self._handle else 0
+        return int(_LIB.dot_sph_hnsw_ntotal(self._handle)) if self._handle else 0
+
+    @property
+    def is_readonly(self) -> bool:
+        return bool(_LIB.dot_sph_hnsw_is_readonly(self._handle)) if self._handle else False
 
     @property
     def ram_bytes(self) -> int:
-        base = int(_LIB.sph_hnsw_ram_bytes(self._handle)) if self._handle else 0
-        if self.mu_pole is not None:
-            base += int(self.mu_pole.nbytes)
-        return base
+        return int(_LIB.dot_sph_hnsw_ram_bytes(self._handle)) if self._handle else 0
 
-    def add(self, vectors: np.ndarray, chunk_size: int = 100000, n_threads: int = 8) -> None:
+    @property
+    def reachable_layer0(self) -> int:
+        return int(_LIB.dot_sph_hnsw_reachable_layer0(self._handle)) if self._handle else 0
+
+    def add(
+        self,
+        vectors: np.ndarray,
+        chunk_size: int = 100000,
+        n_threads: int = 8,
+        ids: Optional[Iterable[int] | np.ndarray] = None,
+    ) -> None:
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
-        X = np.ascontiguousarray(vectors, dtype=np.float32)
-        if X.ndim == 1:
-            X = X[None, :]
-        if X.ndim != 2 or X.shape[1] != self.dim:
-            raise ValueError(f"Expected (N, {self.dim}) array, got {X.shape}")
+        X = _validate_matrix(vectors, self.dim, allow_empty=True)
         if X.shape[0] == 0:
             return
-        if not np.all(np.isfinite(X)):
-            raise ValueError("Input vectors contain NaN or Inf")
-        if self.use_apl and self.mu_pole is None:
-            self.mu_pole = _compute_apl_pole(X, self.dim)
-        if self.metric == "mips" and not self._mips_scale_set:
-            self.mips_norm_scale = _compute_mips_norm_scale(X)
-            self._mips_scale_set = True
+        id_arr = _validate_ext_ids(ids, X.shape[0])
 
-        u8p = ctypes.POINTER(ctypes.c_uint8)
-        u16p = ctypes.POINTER(ctypes.c_uint16)
+        f32p = ctypes.POINTER(ctypes.c_float)
+        i64p = ctypes.POINTER(ctypes.c_int64)
         for i0 in range(0, X.shape[0], chunk_size):
-            Xc = X[i0 : i0 + chunk_size]
-            _, p4, a4, b_u16, _, _, e8c, e8a, fp16 = _encode_chunk_cpp(
-                Xc, self.blocks, self.metric, self.use_sign_flip, self.seed,
-                self.use_apl, self.mu_pole, self._lut4,
-                False, self.build_e8_residual, self.build_fp16_rerank,
-                n_threads=n_threads, mips_norm_scale=self.mips_norm_scale,
-            )
-            _LIB.sph_hnsw_add_batch(
+            Xc = np.ascontiguousarray(X[i0 : i0 + chunk_size], dtype=np.float32)
+            ic = np.ascontiguousarray(id_arr[i0 : i0 + chunk_size]) if id_arr is not None else None
+            rc = _LIB.dot_sph_hnsw_add(
                 self._handle,
-                p4.ctypes.data_as(u8p),
-                a4.ctypes.data_as(u16p),
-                b_u16.ctypes.data_as(u16p) if b_u16 is not None else u16p(),
-                e8c.ctypes.data_as(u8p) if e8c is not None else u8p(),
-                e8a.ctypes.data_as(u16p) if e8a is not None else u16p(),
-                fp16.ctypes.data_as(u16p) if fp16 is not None else u16p(),
+                Xc.ctypes.data_as(f32p),
+                ic.ctypes.data_as(i64p) if ic is not None else i64p(),
                 Xc.shape[0],
-                ctypes.c_uint32(self.seed & 0xFFFFFFFF),
                 int(n_threads),
             )
+            _check_status(rc, "dot_sph_hnsw_add")
+            if id_arr is not None:
+                self._has_custom_ids = True
+
+    def remove_ids(self, ids: Iterable[int] | np.ndarray) -> int:
+        arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64).ravel())
+        if arr.size == 0:
+            return 0
+        removed = ctypes.c_int32(0)
+        rc = _LIB.dot_sph_hnsw_remove_ids(
+            self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), arr.size, ctypes.byref(removed)
+        )
+        _check_status(rc, "dot_sph_hnsw_remove_ids")
+        return int(removed.value)
 
     def search(
         self,
@@ -1515,43 +1371,39 @@ class SphericalHNSWIndex:
         top_k: int = 10,
         ef_search: int = 64,
         rerank_k: int = 0,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
         q1 = _validate_single_query(query, self.dim)
         N = self.ntotal
         if N == 0:
-            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
-        Q_rot, Q_raw, _, bq, rq = _prep_queries_batch(
-            q1, self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, False, n_threads=1,
-        )
+            return _format_output_ids(np.empty(0, dtype=np.int64), self._has_custom_ids), np.empty(0, dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty(k, dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty(k, dtype=np.int64)
         out_sc = np.empty(k, dtype=np.float32)
-        f32p = ctypes.POINTER(ctypes.c_float)
-        _LIB.sph_hnsw_search(
+        rc = _LIB.dot_sph_hnsw_search(
             self._handle,
-            Q_rot[0].ctypes.data_as(f32p),
-            Q_raw[0].ctypes.data_as(f32p) if self.build_fp16_rerank else f32p(),
-            ctypes.c_float(float(bq[0])),
-            ctypes.c_float(float(rq[0])),
-            int(ef_search),
+            q1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            1,
             k,
+            int(ef_search),
             int(rerank_k),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_sc.ctypes.data_as(f32p),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
+            1,
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_hnsw_search")
+        valid = np.isfinite(out_sc)
+        if not np.all(valid):
+            out_ids, out_sc = out_ids[valid], out_sc[valid]
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
     def new_prepared_buffer(self, top_k: int = 10) -> _PreparedQueryBuffer:
-        """Create a reusable single-query scratch buffer (call outside tight search loops)."""
-        return _PreparedQueryBuffer(
-            self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, top_k=top_k,
-        )
+        return _PreparedQueryBuffer(self.dim, top_k=top_k)
 
     def run_prepared_query(
         self,
@@ -1560,36 +1412,42 @@ class SphericalHNSWIndex:
         ef_search: int = 64,
         rerank_k: int = 0,
     ) -> int:
-        """Execute full query transform + HNSW-Paley4 search into `buf.out_idx[:k]`."""
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
+        if not np.all(np.isfinite(buf.q_raw)):
+            raise ValueError("Query contains NaN or Inf")
         N = self.ntotal
         if N == 0:
             return 0
         k = min(int(top_k), N)
         buf.ensure_top_k(k)
-        bq, rq_perp = buf.compute_rotated_query(validate_finite=True)
-        f32p = ctypes.POINTER(ctypes.c_float)
-        q_rerank_ptr = (
-            (buf.q_raw_ptr if self.metric == "mips" else buf.q_unit_ptr)
-            if self.build_fp16_rerank
-            else f32p()
-        )
-        _LIB.sph_hnsw_search(
+        rc = _LIB.dot_sph_hnsw_search(
             self._handle,
-            buf.q_rot_ptr,
-            q_rerank_ptr,
-            ctypes.c_float(float(bq)),
-            ctypes.c_float(float(rq_perp)),
-            int(ef_search),
+            buf.q_raw_ptr,
+            1,
             k,
+            int(ef_search),
             int(rerank_k),
-            buf.out_idx_ptr,
+            ctypes.POINTER(ctypes.c_uint64)(),
+            0,
+            1,
+            buf.out_ids64_ptr,
             buf.out_sc_ptr,
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            buf.out_sc[:k] *= np.float32(self.mips_norm_scale)
-        return k
+        _check_status(rc, "dot_sph_hnsw_search_prepared")
+        k_valid = int(np.count_nonzero(np.isfinite(buf.out_sc[:k])))
+        buf.k_eff = k_valid
+        buf.has_custom_ids = self._has_custom_ids
+        if not self._has_custom_ids:
+            buf.out_idx[:k_valid] = buf.out_ids64[:k_valid]
+        else:
+            i32_min, i32_max = np.iinfo(np.int32).min, np.iinfo(np.int32).max
+            sub = buf.out_ids64[:k_valid]
+            if np.all((sub >= i32_min) & (sub <= i32_max)):
+                buf.out_idx[:k_valid] = sub
+            else:
+                buf.out_idx[:k_valid] = -1
+        return k_valid
 
     def search_batch(
         self,
@@ -1598,49 +1456,46 @@ class SphericalHNSWIndex:
         ef_search: int = 64,
         rerank_k: int = 0,
         n_threads: int = 8,
+        allow_mask: Optional[np.ndarray | Iterable[int]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         if top_k <= 0:
             raise ValueError(f"top_k must be > 0, got {top_k}")
-        Q_rot, Q_raw, _, bq, rq = _prep_queries_batch(
-            queries, self.dim, self.blocks, self.metric, self.use_sign_flip,
-            self.seed, self.use_apl, self.mu_pole, False, n_threads=n_threads,
-        )
-        B = Q_rot.shape[0]
+        Q = _validate_matrix(queries, self.dim, allow_empty=True)
+        B = Q.shape[0]
         N = self.ntotal
         if N == 0 or B == 0:
-            return np.empty((B, 0), dtype=np.int32), np.empty((B, 0), dtype=np.float32)
+            return _format_output_ids(np.empty((B, 0), dtype=np.int64), self._has_custom_ids), np.empty((B, 0), dtype=np.float32)
         k = min(int(top_k), N)
-        out_idx = np.empty((B, k), dtype=np.int32)
+        bits = _pack_allow_bitset(allow_mask, N)
+        out_ids = np.empty((B, k), dtype=np.int64)
         out_sc = np.empty((B, k), dtype=np.float32)
-        f32p = ctypes.POINTER(ctypes.c_float)
-        _LIB.sph_hnsw_search_batch(
+        rc = _LIB.dot_sph_hnsw_search(
             self._handle,
-            Q_rot.ctypes.data_as(f32p),
-            Q_raw.ctypes.data_as(f32p) if self.build_fp16_rerank else f32p(),
-            bq.ctypes.data_as(f32p),
-            rq.ctypes.data_as(f32p),
+            Q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             B,
-            int(ef_search),
             k,
+            int(ef_search),
             int(rerank_k),
+            bits.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if bits is not None else ctypes.POINTER(ctypes.c_uint64)(),
+            bits.size if bits is not None else 0,
             int(n_threads),
-            out_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_sc.ctypes.data_as(f32p),
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            out_sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
-        if self.metric == "mips" and self.mips_norm_scale != 1.0:
-            out_sc *= np.float32(self.mips_norm_scale)
-        return out_idx, out_sc
+        _check_status(rc, "dot_sph_hnsw_search_batch")
+        return _format_output_ids(out_ids, self._has_custom_ids), out_sc
 
     def save(self, path: str | Path) -> None:
         p = Path(path)
         p.mkdir(parents=True, exist_ok=True)
         bin_path = str(p / "hnsw_index.svdbhnsw").encode("utf-8")
-        rc = _LIB.sph_hnsw_save(self._handle, bin_path)
-        if rc != 0:
-            raise IOError(f"sph_hnsw_save failed with error code {rc}")
+        rc = _LIB.dot_sph_hnsw_save(self._handle, bin_path)
+        _check_status(rc, "dot_sph_hnsw_save")
         meta = {
-            "format": "DOT_SPHERICAL_HNSW_V3",
+            "format": "DOT_SPHERICAL_HNSW_SVDB3",
+            "version": __version__,
             "dim": self.dim,
+            "eff_dim": self.eff_dim,
             "M": self.M,
             "ef_construction": self.ef_construction,
             "metric": self.metric,
@@ -1650,43 +1505,38 @@ class SphericalHNSWIndex:
             "use_sign_flip": self.use_sign_flip,
             "seed": self.seed,
             "ntotal": self.ntotal,
-            "mips_norm_scale": self.mips_norm_scale,
+            "has_custom_ids": self._has_custom_ids,
         }
         (p / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        if self.mu_pole is not None:
-            np.save(p / "mu_pole_f32.npy", self.mu_pole)
 
     @classmethod
-    def load(cls, path: str | Path) -> "SphericalHNSWIndex":
+    def load(cls, path: str | Path, mmap: bool = False, verify_crc: bool = True) -> "SphericalHNSWIndex":
         p = Path(path)
-        meta = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
+        bin_file = p / "hnsw_index.svdbhnsw"
+        meta = json.loads((p / "manifest.json").read_text(encoding="utf-8")) if (p / "manifest.json").exists() else {}
+        h = ctypes.c_void_p()
+        if mmap:
+            rc = _LIB.dot_sph_hnsw_view_mmap(str(bin_file).encode("utf-8"), 1 if verify_crc else 0, ctypes.byref(h))
+        else:
+            rc = _LIB.dot_sph_hnsw_load(str(bin_file).encode("utf-8"), ctypes.byref(h))
+        _check_status(rc, "SphericalHNSWIndex.load")
+
         obj = cls.__new__(cls)
-        obj._handle = None
-        obj.dim = int(meta["dim"])
-        obj.M = int(meta["M"])
-        obj.ef_construction = int(meta["ef_construction"])
-        obj.metric = meta.get("metric", "cosine")
-        obj.blocks = decompose_paley2(obj.dim)
-        obj.use_apl = bool(meta.get("use_apl", True))
-        obj.build_e8_residual = bool(meta.get("build_e8_residual", False))
-        obj.build_fp16_rerank = bool(meta.get("build_fp16_rerank", False))
-        obj.use_sign_flip = bool(meta.get("use_sign_flip", True))
-        obj.seed = int(meta.get("seed", 20261204))
-        obj.mips_norm_scale = float(meta.get("mips_norm_scale", 1.0))
-        obj._mips_scale_set = (int(meta.get("ntotal", 0)) > 0)
-        obj._lut4 = np.ascontiguousarray(LLOYD_4BIT_I8_F32, dtype=np.float32)
-        obj.mu_pole = (
-            np.ascontiguousarray(np.load(p / "mu_pole_f32.npy", allow_pickle=False), dtype=np.float32)
-            if (p / "mu_pole_f32.npy").exists()
-            else None
-        )
-        err = ctypes.c_int32(-1)
-        h = _LIB.sph_hnsw_load(str(p / "hnsw_index.svdbhnsw").encode("utf-8"), ctypes.byref(err))
-        if not h or err.value != 0:
-            raise ValueError(f"Failed to load SphHnswIndex (error={err.value}; -2=checksum, -3=corrupt structure)")
+        obj._destroy_fn = _LIB.dot_sph_hnsw_destroy
         obj._handle = h
-        if obj.use_apl and obj.ntotal > 0 and (obj.mu_pole is None or obj.mu_pole.shape != (obj.dim,)):
-            raise ValueError("Missing or mismatched mu_pole_f32.npy for APL HNSW index")
+        obj.dim = int(_LIB.dot_sph_hnsw_raw_dim(h))
+        obj.eff_dim = int(_LIB.dot_sph_hnsw_eff_dim(h))
+        obj.M = int(_LIB.dot_sph_hnsw_m(h))
+        obj.ef_construction = int(_LIB.dot_sph_hnsw_ef_construction(h))
+        fl = int(_LIB.dot_sph_hnsw_flags(h))
+        obj.metric = "mips" if (fl & DOT_SPH_FLAG_MIPS) else "cosine"
+        obj.blocks = decompose_paley2(obj.eff_dim)
+        obj.use_apl = bool(fl & DOT_SPH_FLAG_USE_APL)
+        obj.build_e8_residual = bool(fl & DOT_SPH_FLAG_HAS_E8)
+        obj.build_fp16_rerank = bool(fl & DOT_SPH_FLAG_HAS_FP16)
+        obj.use_sign_flip = int(_LIB.dot_sph_hnsw_sign_mode(h)) != DOT_SPH_SIGN_NONE
+        obj.seed = int(_LIB.dot_sph_hnsw_seed(h))
+        obj._has_custom_ids = bool(meta.get("has_custom_ids", False)) or bool(_LIB.dot_sph_hnsw_has_ext_ids(h))
         return obj
 
 

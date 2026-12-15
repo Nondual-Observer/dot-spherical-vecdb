@@ -77,30 +77,21 @@ def run_sisap_benchmark(
     self_join: bool = False,
 ) -> Tuple[float, List[dict]]:
     D = int(db.shape[1])
-    eff_d = ((D + 31) // 32) * 32
-    if eff_d != D:
-        db_p = np.zeros((db.shape[0], eff_d), dtype=np.float32)
-        db_p[:, :D] = db
-    else:
-        db_p = np.ascontiguousarray(db, dtype=np.float32)
-
+    db_p = np.ascontiguousarray(db, dtype=np.float32)
     is_self_join = bool(self_join or queries is None)
     if is_self_join:
         q_p = db_p
     else:
-        assert queries is not None
-        if eff_d != D:
-            q_p = np.zeros((queries.shape[0], eff_d), dtype=np.float32)
-            q_p[:, :D] = queries
-        else:
-            q_p = np.ascontiguousarray(queries, dtype=np.float32)
+        if queries is None:
+            raise ValueError("queries must be provided when self_join=False")
+        q_p = np.ascontiguousarray(queries, dtype=np.float32)
 
     k_search = int(k) + 1 if is_self_join else int(k)
 
     t0 = time.perf_counter()
     if mode == "hnsw":
         index: Any = SphericalHNSWIndex(
-            dim=eff_d,
+            dim=D,
             M=M,
             ef_construction=ef_construction,
             metric=metric,
@@ -110,7 +101,7 @@ def run_sisap_benchmark(
     else:
         c_eff = min(1024, max(1, db_p.shape[0] // 32))
         index = SphericalIVFIndex(
-            dim=eff_d,
+            dim=D,
             nlist=c_eff,
             metric=metric,
             use_apl=True,

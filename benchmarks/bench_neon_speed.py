@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -19,6 +18,7 @@ Hardware Benchmark of Native C++ ARM64 NEON Zero-Unpack Engine on Apple Silicon:
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 import sys as _sys
@@ -27,7 +27,6 @@ if str(_REPO_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_REPO_ROOT))
 
 import numpy as np
-import torch
 
 from spherical_index import SphericalIndex, fp32_search_neon
 
@@ -80,7 +79,6 @@ def main() -> None:
     t0 = time.perf_counter()
     idx = SphericalIndex(dim=D, use_sign_flip=True, seed=20261204, build_1bit=True)
     idx.add(DB)
-    idx._consolidate()
     t_build = time.perf_counter() - t0
     ram_4bit_mib = (idx.packed4.nbytes + N * 2) / (1024 ** 2)
     ram_1bit_mib = (idx.packed1.nbytes + N * 2) / (1024 ** 2)
@@ -96,7 +94,8 @@ def main() -> None:
     save_dir = Path(os.environ.get("SPH_VECDB_DATA", "./data")) / "test_index_1536"
     idx.save(save_dir)
     idx2 = SphericalIndex.load(save_dir)
-    assert idx2.ntotal == N and np.array_equal(idx2.packed4, idx.packed4)
+    if idx2.ntotal != N or not np.array_equal(idx2.packed4, idx.packed4):
+        raise RuntimeError(f"Save/Load round-trip mismatch: ntotal={idx2.ntotal} vs {N}")
     print(f"  Save/Load round-trip VERIFIED ({save_dir})", flush=True)
 
     # 2. Verify Recall@10 of the ACTUAL C++ NEON int8-LUT Zero-Unpack kernel!
@@ -143,12 +142,12 @@ def main() -> None:
     # 4. 1,000,000-VECTOR SCALE TEST (1M x 1536d in RAM on MacBook CPU!)
     print("\n=== 4. 1,000,000-VECTOR SCALE TEST (1M x 1536d: FP32=5.86 GiB vs Sph-4bit=734 MiB vs Sph-1bit=185 MiB) ===", flush=True)
     idx_1m = SphericalIndex(dim=D, use_sign_flip=True, seed=20261204, build_1bit=True)
-    # Tile 99K real vectors 10x + 10K to get exact 1,000,000 real-distribution vectors
-    idx_1m.packed4 = np.ascontiguousarray(np.concatenate([idx.packed4] * 10 + [idx.packed4[:10000]], axis=0))
-    idx_1m.alpha4 = np.ascontiguousarray(np.concatenate([idx.alpha4] * 10 + [idx.alpha4[:10000]], axis=0))
-    idx_1m.packed1 = np.ascontiguousarray(np.concatenate([idx.packed1] * 10 + [idx.packed1[:10000]], axis=0))
-    idx_1m.alpha1 = np.ascontiguousarray(np.concatenate([idx.alpha1] * 10 + [idx.alpha1[:10000]], axis=0))
-    assert idx_1m.ntotal == 1_000_000
+    # Tile 99K real vectors 10x + 10K via native C++ streaming add() to reach exact 1,000,000 vectors
+    for _ in range(10):
+        idx_1m.add(DB, n_threads=8)
+    idx_1m.add(DB[:10000], n_threads=8)
+    if idx_1m.ntotal != 1_000_000:
+        raise RuntimeError(f"Expected 1,000,000 vectors, got {idx_1m.ntotal}")
 
     # Warmup 1M
     _ = idx_1m.search(Q[0], top_k=10, n_threads=8)

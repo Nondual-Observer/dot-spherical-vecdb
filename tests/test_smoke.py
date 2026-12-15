@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ctypes
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -318,6 +319,348 @@ def test_adversarial_boundaries_and_regressions():
     print("[PASS] Adversarial boundaries (APL 1b/cascade, extreme MIPS 1e-5..1e6, batch guard, degenerate sets, 1x1 streaming, 2-block 1408d)")
 
 
+def test_svdb3_mmap_crud_filters_and_threads():
+    """Verify SVDB3 v2.3.0 features: non-mult32 dims, 64-bit IDs, remove_ids, allow_mask, mmap=True,
+    exact MIPS FP16 scale, 100% HNSW Prop 2(b)(ii) reachability, and Python ThreadPoolExecutor safety."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(20261230)
+    N, raw_dim = 800, 300  # non-multiple of 32 -> auto-aligns to 320 in C++!
+    X = rng.standard_normal((N, raw_dim), dtype=np.float32)
+    X /= np.linalg.norm(X, axis=1, keepdims=True)
+    ext_ids = np.arange(10_000_000_000, 10_000_000_000 + N, dtype=np.int64)
+
+    for cls, kwargs, skw in [
+        (SphericalIndex, dict(dim=raw_dim, use_apl=True, build_e8_residual=True), dict(top_k=5, rerank_k=25)),
+        (SphericalIVFIndex, dict(dim=raw_dim, nlist=16, build_e8_residual=True), dict(top_k=5, nprobe=8, rerank_k=25)),
+        (SphericalHNSWIndex, dict(dim=raw_dim, M=8, ef_construction=48, build_e8_residual=True), dict(top_k=5, ef_search=48, rerank_k=25)),
+    ]:
+        ix = cls(**kwargs)
+        assert ix.dim == 300 and ix.eff_dim == 320
+        ix.add(X, ids=ext_ids, n_threads=4)
+        if isinstance(ix, SphericalHNSWIndex):
+            assert ix.reachable_layer0 == N, f"Prop 2(b)(ii) reachability {ix.reachable_layer0} != {N}"
+
+        ids0, _ = ix.search(X[123], **skw)
+        assert ids0.dtype == np.int64 and int(ids0[0]) == int(ext_ids[123])
+
+        # Narrow <1% boolean filter mask (only 4 allowed out of 800 = 0.5%)
+        mask = np.zeros(N, dtype=bool)
+        mask[[10, 123, 456, 789]] = True
+        f_ids, _ = ix.search(X[456], allow_mask=mask, **skw)
+        assert len(f_ids) == 4 and int(f_ids[0]) == int(ext_ids[456])
+
+        # Tombstone delete
+        removed = ix.remove_ids([int(ext_ids[123])])
+        assert removed == 1
+        d_ids, _ = ix.search(X[123], **skw)
+        assert int(ext_ids[123]) not in set(d_ids.tolist())
+
+        # Zero-copy `mmap=True` load + read-only mutation guard
+        with tempfile.TemporaryDirectory() as td:
+            ix.save(td)
+            mm = cls.load(td, mmap=True)
+            assert mm.is_readonly is True
+            m_ids, m_sc = mm.search(X[456], **skw)
+            r_ids, r_sc = ix.search(X[456], **skw)
+            assert np.array_equal(m_ids, r_ids) and np.allclose(m_sc, r_sc, atol=1e-5)
+            blocked = False
+            try:
+                mm.add(X[:2], ids=ext_ids[:2])
+            except PermissionError:
+                blocked = True
+            assert blocked, f"{cls.__name__} mmap=True failed to reject add()"
+
+    # Exact MIPS 1e6 + Local-APL + FP16 rerank score scale ([P0-1] Python gate)
+    X_mips = (X[:300] * np.float32(1e5)).astype(np.float32)
+    ivf_m = SphericalIVFIndex(dim=raw_dim, nlist=12, metric="mips", local_apl=True, build_fp16_rerank=True)
+    ivf_m.add(X_mips, n_threads=4)
+    im, sm = ivf_m.search(X_mips[77], top_k=5, nprobe=12, rerank_k=20)
+    exact_ip = float(X_mips[77] @ X_mips[77])
+    assert int(im[0]) == 77 and abs(float(sm[0]) - exact_ip) / exact_ip < 5e-3
+
+    # Multi-threaded Python ThreadPoolExecutor concurrent read/write
+    h_mt = SphericalHNSWIndex(dim=64, M=8, ef_construction=32)
+    X64 = rng.standard_normal((400, 64), dtype=np.float32)
+    h_mt.add(X64[:200], n_threads=2)
+
+    def _worker(tid: int) -> int:
+        if tid == 0:
+            h_mt.add(X64[200:300], n_threads=2)
+            h_mt.add(X64[300:400], n_threads=2)
+            return h_mt.ntotal
+        ids_t, _ = h_mt.search_batch(X64[:32], top_k=5, ef_search=24, n_threads=1)
+        return int(ids_t.shape[0])
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(_worker, t) for t in range(8)]
+        res = [f.result() for f in futs]
+    assert h_mt.ntotal == 400 and h_mt.reachable_layer0 == 400 and all(r > 0 for r in res)
+    print("[PASS] SVDB3 v2.3.0 features (300d auto-align, int64 IDs, remove_ids, <1% allow_mask, mmap=True, MIPS FP16, MT safety)")
+
+
+def test_redteam_python_regressions() -> None:
+    import gc
+    import importlib
+    import os
+
+    rng = np.random.default_rng(20261215)
+
+    # 1. [Pub-P0-2]: SphericalHNSWIndex custom seed=42 preserved across save -> load & mmap=True
+    X128 = rng.standard_normal((50, 128), dtype=np.float32)
+    h42 = SphericalHNSWIndex(dim=128, M=16, ef_construction=48, seed=42, use_apl=False)
+    h42.add(X128)
+    with tempfile.TemporaryDirectory() as td:
+        h42.save(td)
+        h42_ram = SphericalHNSWIndex.load(td, mmap=False)
+        h42_mm = SphericalHNSWIndex.load(td, mmap=True)
+        assert h42_ram.seed == 42 and h42_mm.seed == 42
+        ids_r, _ = h42_ram.search_batch(X128, top_k=1, ef_search=48)
+        ids_m, _ = h42_mm.search_batch(X128, top_k=1, ef_search=48)
+        assert int(np.sum(ids_r[:, 0] == np.arange(50))) == 50
+        assert int(np.sum(ids_m[:, 0] == np.arange(50))) == 50
+
+    # 2. [Pub-P0-3]: Read-only & GC-pinned zero-copy mmap views (0 SIGBUS, 0 SIGSEGV) + safe mutable snapshots
+    f64 = SphericalIndex(dim=64, build_1bit=True)
+    X64 = rng.standard_normal((32, 64), dtype=np.float32)
+    f64.add(X64[:16])
+    ram_p4 = f64.packed4
+    assert ram_p4.flags.writeable is False
+    snap_first = int(ram_p4[0, 0])
+    f64.add(X64[16:])  # triggers C++ vector reallocation; snapshot must stay valid
+    assert int(ram_p4[0, 0]) == snap_first
+
+    with tempfile.TemporaryDirectory() as td:
+        f64.save(td)
+        mm_f = SphericalIndex.load(td, mmap=True)
+        assert mm_f.packed4.flags.writeable is False
+        wrote = False
+        try:
+            mm_f.packed4[0, 0] = 42
+            wrote = True
+        except ValueError:
+            pass
+        assert not wrote, "PROT_READ mmap view must be read-only (no SIGBUS)"
+
+        # Detached view must pin owner index lifetime across GC
+        detached = SphericalIndex.load(td, mmap=True).packed4
+        gc.collect()
+        assert detached.shape == (32, 32) and 0 <= int(detached[0, 0]) <= 255
+
+    # 3. [Pub-P1-5] & [Pub-P2-6]: 64-bit custom IDs restored without manifest.json + run_prepared_query ids_view()
+    ext64 = np.array([10**12 + i for i in range(40)], dtype=np.int64)
+    for cls, kw, skw in [
+        (SphericalIndex, dict(dim=64), dict(top_k=3)),
+        (SphericalIVFIndex, dict(dim=64, nlist=4), dict(top_k=3, nprobe=4)),
+        (SphericalHNSWIndex, dict(dim=64, M=8, ef_construction=24), dict(top_k=3, ef_search=24)),
+    ]:
+        ix = cls(**kw)
+        ix.add(X64[:40] if X64.shape[0] >= 40 else np.vstack([X64, X64[:8]]), ids=ext64)
+        with tempfile.TemporaryDirectory() as td:
+            ix.save(td)
+            os.remove(os.path.join(td, "manifest.json"))
+            ix2 = cls.load(td, mmap=False)
+            assert ix2._has_custom_ids is True
+            r_ids, _ = ix2.search(X64[5], **skw)
+            assert int(r_ids[0]) == int(ext64[5])
+            if cls is SphericalHNSWIndex:
+                buf = ix2.new_prepared_buffer(top_k=3)
+                buf.q_raw[:] = X64[5]
+                ix2.run_prepared_query(buf, top_k=3, ef_search=24)
+                assert int(buf.ids_view()[0]) == int(ext64[5])
+
+    # 4. [Math-P2-1] & [Pub-P2-6]: High-dimensional 2-block (8288 -> 8288) & pow2 fallback (11680 -> 16384, 20000 -> 32768) & cap > 65536
+    for big_d, exp_eff in [(8288, 8288), (11680, 16384), (20000, 32768)]:
+        Xb = rng.standard_normal((8, big_d), dtype=np.float32)
+        ib = SphericalIndex(dim=big_d)
+        assert ib.eff_dim == exp_eff
+        ib.add(Xb)
+        bid, _ = ib.search(Xb[3], top_k=2)
+        assert int(bid[0]) == 3
+
+    rejected_70k = False
+    try:
+        SphericalIndex(dim=70000)
+    except ValueError:
+        rejected_70k = True
+    assert rejected_70k, "dim > 65536 must raise ValueError"
+
+    # 5. [Pub-P1-5]: Benchmark leaderboard module imports cleanly without removed internal symbols
+    mod_bench = importlib.import_module("benchmarks.bench_leaderboard_head_to_head")
+    assert hasattr(mod_bench, "main")
+    print("[PASS] Red-Team Python regressions (HNSW seed=42, zero-copy read-only mmap GC pin, manifest-free int64 IDs, dim=20000)")
+
+
+def test_deep_python_boundary_effects() -> None:
+    from integrations.vectordbbench.dot_spherical_client import DotSphericalVectorDBClient
+
+    rng = np.random.default_rng(20261216)
+
+    # 1. [Edge-7]: SphericalIVFIndex.nlist dynamic sync when nlist > N_train & tombstone prepared-query valid count
+    X20 = rng.standard_normal((20, 64), dtype=np.float32)
+    ivf = SphericalIVFIndex(dim=64, nlist=512)
+    assert ivf.nlist == 512
+    ivf.add(X20)
+    ivf.flush()
+    assert ivf.nlist == 20, f"Expected clamped nlist=20, got {ivf.nlist}"
+
+    # Tombstone 18 of 20 vectors -> run_prepared_query(top_k=10) must return 2 valid hits (0 trailing -1s!)
+    assert ivf.remove_ids(list(range(18))) == 18
+    buf_i = ivf.new_prepared_buffer(top_k=10)
+    buf_i.stage_raw(X20[19])
+    n_i = ivf.run_prepared_query(buf_i, top_k=10, nprobe=4)
+    assert n_i == 2 and set(buf_i.ids_view().tolist()) == {18, 19}
+
+    hn = SphericalHNSWIndex(dim=64, M=4, ef_construction=16)
+    hn.add(X20)
+    assert hn.remove_ids(list(range(18))) == 18
+    buf_h = hn.new_prepared_buffer(top_k=10)
+    buf_h.stage_raw(X20[18])
+    n_h = hn.run_prepared_query(buf_h, top_k=10, ef_search=16)
+    assert n_h == 2 and set(buf_h.ids_view().tolist()) == {18, 19}
+
+    # 2. Non-contiguous strided views, Fortran-order matrices, dim=1, INT64_MIN/MAX IDs & empty allow_mask=[]
+    X_big = rng.standard_normal((40, 32), dtype=np.float32)
+    X_strided = X_big[::2, :]  # non-contiguous row stride
+    X_fortran = np.asfortranarray(X_big[1::2, :])  # column-major memory layout
+    extreme_ids = np.array(
+        [np.iinfo(np.int64).min, np.iinfo(np.int64).max] + [-(1 << 60) + i * (1 << 55) for i in range(18)],
+        dtype=np.int64,
+    )
+
+    f1 = SphericalIndex(dim=1)
+    f1.add(np.array([[1.0], [-1.0]], dtype=np.float32), ids=[extreme_ids[0], extreme_ids[-1]])
+    r1_ids, _ = f1.search(np.array([0.5], dtype=np.float32), top_k=2)
+    assert int(r1_ids[0]) == int(extreme_ids[0])
+    e_ids, e_sc = f1.search(np.array([0.5], dtype=np.float32), top_k=2, allow_mask=[])
+    assert e_ids.size == 0 and e_sc.size == 0
+
+    h_layout = SphericalHNSWIndex(dim=32, M=8, ef_construction=32)
+    h_layout.add(X_strided, ids=extreme_ids)
+    h_layout.add(X_fortran, ids=np.arange(100, 120, dtype=np.int64))
+    q_ids, _ = h_layout.search(X_strided[7], top_k=3)
+    assert int(q_ids[0]) == int(extreme_ids[7])
+
+    # 3. [Edge-8]: VectorDBBench copy_for_thread() called while dirty (before explicit optimize())
+    with tempfile.TemporaryDirectory() as td:
+        client = DotSphericalVectorDBClient(dim=32, db_path=td, mode="hnsw", M=8, ef_construction=24, ef_search=24)
+        with client.init():
+            cnt, err = client.insert_embeddings(X_strided.tolist(), metadata=[int(x) for x in range(1000, 1020)])
+            assert cnt == 20 and err is None
+            worker = client.copy_for_thread()  # auto-flushes dirty index so mmap worker succeeds immediately!
+            with worker.init():
+                assert worker._index.is_readonly is True
+                hits = worker.search_embedding(X_strided[3].tolist(), k=3)
+                assert hits[0] == 1003
+
+    print("[PASS] Deep Python boundary effects (IVF nlist sync, prepared tombstone count, Fortran/strided/1D/INT64_MAX, VDBB dirty clone)")
+
+
+def test_neon_python_and_cli_regressions() -> None:
+    import benchmark_cli
+    from integrations.ann_benchmarks.module import DotSphericalVecDB as AnnAdapter
+    from integrations.vectordbbench.dot_spherical_client import DotSphericalVectorDBClient
+    from integrations.vibe.module import DotSphericalHNSW as VibeHNSW
+
+    rng = np.random.default_rng(20261217)
+    X64 = rng.standard_normal((32, 64), dtype=np.float32)
+
+    # 1. [Neon-9]: Failed add(..., ids=...) on read-only mmap view must NOT flip _has_custom_ids
+    for cls, kw, skw in [
+        (SphericalIndex, dict(dim=64), dict(top_k=3)),
+        (SphericalIVFIndex, dict(dim=64, nlist=4), dict(top_k=3, nprobe=4)),
+        (SphericalHNSWIndex, dict(dim=64, M=8, ef_construction=24), dict(top_k=3, ef_search=24)),
+    ]:
+        ix = cls(**kw)
+        ix.add(X64)
+        with tempfile.TemporaryDirectory() as td:
+            ix.save(td)
+            mm = cls.load(td, mmap=True)
+            assert mm._has_custom_ids is False
+            caught = False
+            try:
+                mm.add(X64[:2], ids=[1001, 1002])
+            except PermissionError:
+                caught = True
+            assert caught and mm._has_custom_ids is False
+            ids_after, _ = mm.search(X64[0], **skw)
+            assert ids_after.dtype == np.int32
+
+    # Float allow_mask must raise TypeError instead of silent truncation
+    ix_flt = SphericalIndex(dim=64)
+    ix_flt.add(X64)
+    caught_flt = False
+    try:
+        ix_flt.search(X64[0], top_k=2, allow_mask=np.array([0.5, 1.5], dtype=np.float32))
+    except TypeError:
+        caught_flt = True
+    assert caught_flt, "Floating-point allow_mask must raise TypeError"
+
+    # 2. [Neon-3]: IVF train() after add() raises ValueError without corrupting ntotal
+    ivf_t = SphericalIVFIndex(dim=64, nlist=4)
+    ivf_t.add(X64)
+    caught_retrain = False
+    try:
+        ivf_t.train(X64)
+    except ValueError:
+        caught_retrain = True
+    assert caught_retrain and ivf_t.ntotal == 32
+
+    # 3. [Neon-8]: benchmark_cli handles non-mult32 dim=100 cleanly
+    X100 = rng.standard_normal((40, 100), dtype=np.float32)
+    Q100 = rng.standard_normal((4, 100), dtype=np.float32)
+    benchmark_cli.run_single(X100, Q100, top_k=5, threads=2, metric="cosine", cascade_m=0)
+
+    # 4. [Neon-10]: Adapters sync true eff_dim from C++ (e.g. dim=11680 -> 16384) and avoid duplicate _id_chunks
+    X11k = rng.standard_normal((4, 11680), dtype=np.float32)
+    vibe_h = VibeHNSW("cosine", M=4, ef_construction=16)
+    vibe_h.fit(X11k)
+    assert vibe_h.get_additional()["eff_dim"] == 16384
+    ann_h = AnnAdapter("cosine", {"mode": "hnsw", "M": 4, "ef_construction": 16, "n_threads": 2})
+    ann_h.fit(X11k)
+    assert ann_h.get_additional()["padded_dim"] == 16384
+
+    with tempfile.TemporaryDirectory() as td:
+        vdbb = DotSphericalVectorDBClient(dim=11680, db_path=td, mode="hnsw", M=4, ef_construction=16, ef_search=16)
+        with vdbb.init():
+            assert vdbb._eff_dim == 16384
+            n_ins, err = vdbb.insert_embeddings(X11k.tolist(), metadata=[500, 501, 502, 503])
+            assert n_ins == 4 and err is None and len(vdbb._id_map) == 4
+
+    # 5. rerank_k == top_k E8 rerank activation + manifest-free seed/use_sign_flip preservation
+    X128 = rng.standard_normal((160, 128), dtype=np.float32)
+    X128 /= np.linalg.norm(X128, axis=1, keepdims=True)
+    with tempfile.TemporaryDirectory() as td:
+        for name, factory, load_fn, skw in [
+            ("flat", lambda: SphericalIndex(dim=128, build_e8_residual=True, use_sign_flip=False, seed=42), SphericalIndex.load, {"top_k": 16}),
+            ("ivf", lambda: SphericalIVFIndex(dim=128, nlist=4, build_e8_residual=True, use_sign_flip=False, seed=42), SphericalIVFIndex.load, {"top_k": 16, "nprobe": 4}),
+            ("hnsw", lambda: SphericalHNSWIndex(dim=128, M=8, ef_construction=32, build_e8_residual=True, use_sign_flip=False, seed=42), SphericalHNSWIndex.load, {"top_k": 16, "ef_search": 32}),
+        ]:
+            obj = factory()
+            if isinstance(obj, SphericalIVFIndex):
+                obj.train(X128)
+            obj.add(X128)
+            _, s0 = obj.search(X128[0], rerank_k=0, **skw)
+            _, seq = obj.search(X128[0], rerank_k=16, **skw)
+            assert not np.allclose(s0, seq, atol=1e-5), f"{name}: rerank_k == top_k silently skipped E8 rerank!"
+
+            p_dir = Path(td) / f"nomani_{name}"
+            obj.save(p_dir)
+            (p_dir / "manifest.json").unlink()
+            for use_mm in (False, True):
+                reloaded = load_fn(p_dir, mmap=use_mm)
+                assert reloaded.seed == 42 and reloaded.use_sign_flip is False, (
+                    f"{name} (mmap={use_mm}): manifest-free load drifted seed={reloaded.seed}, sign={reloaded.use_sign_flip}"
+                )
+            reloaded_rw = load_fn(p_dir, mmap=False)
+            p_resave = Path(td) / f"resave_{name}"
+            reloaded_rw.save(p_resave)
+            mani = json.loads((p_resave / "manifest.json").read_text(encoding="utf-8"))
+            assert mani["seed"] == 42 and mani["use_sign_flip"] is False
+
+    print("[PASS] Neon Python/CLI/Adapter & C7 regressions (rerank_k==top_k, manifest-free seed/sign, float allow_mask, CLI 100d, 11680d eff_dim)")
+
+
 if __name__ == "__main__":
     print(f"Running DOT Spherical VecDB smoke & audit suite | backend={get_backend()}")
     test_paley_orthogonality_and_all_256_dims()
@@ -325,4 +668,8 @@ if __name__ == "__main__":
     test_mips_and_edge_cases()
     test_readme_quickstart()
     test_adversarial_boundaries_and_regressions()
+    test_svdb3_mmap_crud_filters_and_threads()
+    test_redteam_python_regressions()
+    test_deep_python_boundary_effects()
+    test_neon_python_and_cli_regressions()
     print("ALL TESTS PASSED.")

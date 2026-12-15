@@ -6,7 +6,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY sph_vecdb_neon.cpp sph_index_ext.hpp Makefile paley_core.py spherical_index.py ./
+COPY include ./include
+COPY src ./src
+COPY Makefile pyproject.toml paley_core.py spherical_index.py ./
 COPY integrations/sisap/run_sisap.py ./run_sisap.py
 
 # Strictly pure C++17 CPU build (0 GPU, 8 vCPU / 24 GB RAM SISAP container profile)

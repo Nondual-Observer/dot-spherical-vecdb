@@ -35,6 +35,7 @@ from integrations.vectordbbench.config import (
     DotSphericalConfig,
     DotSphericalE8Config,
     DotSphericalHNSWConfig,
+    DotSphericalIndexConfig,
     DotSphericalIVFConfig,
 )
 from integrations.vectordbbench.dot_spherical_client import DotSphericalVecDB, DotSphericalVectorDBClient
@@ -289,7 +290,41 @@ def test_vectordbbench_client_multiprocess_and_abc() -> None:
             assert c_reload.mode == "ivf"
             hits100 = c_reload.search_embedding(x100[44], k=5)
             assert hits100[0] == 5044, f"VectorDBBench 100d IVF reload failed: {hits100}"
-    print("[PASS] zilliztech/VectorDBBench client (VectorDB ABC, batch search_embeddings, copy_for_thread, NaN guard)")
+
+        # 3. C7 regressions: UID-scoped default db_path, CLI module Py3.9+ import, and k=100 rerank_k=96 -> 100 activation
+        import importlib
+        default_path = DotSphericalConfig().to_dict()["db_path"]
+        assert default_path != "/tmp/dot_spherical_vdbb_store", f"Fixed /tmp store path must include UID: {default_path}"
+        cli_mod = importlib.import_module("integrations.vectordbbench.cli")
+        assert hasattr(cli_mod, "DotSphericalVecDB")
+
+        # Compare k=100 with default rerank_k=96 (_effective_rerank_k(100)==100) vs e8_residual=False
+        cone120 = _make_cone_dataset(180, 128, seed=2027)
+        c_e8 = DotSphericalVecDB(
+            dim=128,
+            db_config=DotSphericalConfig(db_path=td, num_threads=2),
+            db_case_config=DotSphericalIndexConfig(mode="hnsw", M=12, ef_construction=64, ef_search=128, e8_residual=True, rerank_k=96),
+            collection_name="col_rr100_e8",
+            drop_old=True,
+        )
+        c_no = DotSphericalVecDB(
+            dim=128,
+            db_config=DotSphericalConfig(db_path=td, num_threads=2),
+            db_case_config=DotSphericalIndexConfig(mode="hnsw", M=12, ef_construction=64, ef_search=128, e8_residual=False, rerank_k=0),
+            collection_name="col_rr100_no",
+            drop_old=True,
+        )
+        assert c_e8._effective_rerank_k(100) == 100
+        with c_e8.init(), c_no.init():
+            c_e8.insert_embeddings(cone120)
+            c_no.insert_embeddings(cone120)
+            # Across 10 queries at k=100, E8 rerank ordering at rerank_k==k==100 must diverge from pure 4-bit ordering
+            changed_orders = sum(
+                c_e8.search_embedding(cone120[q], k=100) != c_no.search_embedding(cone120[q], k=100)
+                for q in range(10)
+            )
+            assert changed_orders > 0, "VectorDBBench k=100, rerank_k=96 -> 100 silently skipped E8 reranking!"
+    print("[PASS] zilliztech/VectorDBBench client (VectorDB ABC, batch, copy_for_thread, NaN guard, UID path, CLI import, k=100 E8 rerank)")
 
 
 def test_sisap_challenge_runner() -> None:
@@ -324,9 +359,113 @@ def test_sisap_challenge_runner() -> None:
     print("[PASS] SISAP Indexing Challenge runner (Task 1 self-join, Task 2 queries, 1-based knns, CLI)")
 
 
+def test_local_apl_ivf_complete() -> None:
+    """Comprehensive v2.3 Local-APL IVF audit: accuracy, 1b/E8/FP16, streaming, MIPS 1e-5..1e6, 2-block, legacy."""
+    rng = np.random.default_rng(20261215)
+    D, N, Qn, C = 768, 4000, 100, 16
+    # Multi-cluster anisotropic cone (realistic embedding geometry)
+    pole = rng.standard_normal(D).astype(np.float32)
+    pole /= np.linalg.norm(pole)
+    centers = 0.80 * pole[None, :] + 0.60 * rng.standard_normal((C, D)).astype(np.float32) / np.sqrt(D)
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    cid = rng.integers(0, C, size=N)
+    db = centers[cid] + 0.35 * rng.standard_normal((N, D)).astype(np.float32) / np.sqrt(D)
+    db /= np.linalg.norm(db, axis=1, keepdims=True)
+    q = db[:Qn] + 0.12 * rng.standard_normal((Qn, D)).astype(np.float32) / np.sqrt(D)
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    gt = np.argsort(-(q @ db.T), axis=1)[:, :10]
+
+    # 1. Local-APL with 1-bit + E8-240 + prepared parity + streaming bitwise invariance + save/load
+    idx_all = SphericalIVFIndex(D, nlist=C, metric="cosine", use_apl=True, local_apl=True,
+                                build_1bit=True, build_e8_residual=True, seed=77)
+    idx_all.train(db, n_iters=15)
+    idx_all.add(db, n_threads=4)
+    assert idx_all.local_apl is True
+
+    i4, s4 = idx_all.search_batch(q, top_k=10, nprobe=8, n_threads=4)
+    r1_4b = float(np.mean(i4[:, 0] == gt[:, 0]))
+    r10_4b = float(np.mean([len(set(i4[j]) & set(gt[j])) / 10.0 for j in range(Qn)]))
+    assert r1_4b >= 0.98 and r10_4b >= 0.88, f"Local-APL 4-bit recall too low: R@1={r1_4b:.3f}, R@10={r10_4b:.3f}"
+
+    # Single-query & prepared-buffer exact numerical parity
+    buf = idx_all.new_prepared_buffer(top_k=10)
+    for j in range(5):
+        ij, sj = idx_all.search(q[j], top_k=10, nprobe=8)
+        assert np.array_equal(ij, i4[j]) and np.allclose(sj, s4[j], atol=1e-5)
+        buf.stage_raw(q[j])
+        k_out = idx_all.run_prepared_query(buf, top_k=10, nprobe=8)
+        assert k_out == 10 and np.array_equal(buf.out_idx[:10], ij) and np.allclose(buf.out_sc[:10], sj, atol=1e-5)
+
+    # 1-bit intra-list prefilter with Local-APL
+    i1b, _ = idx_all.search_batch(q, top_k=10, nprobe=8, prefilter_1bit_m=96, n_threads=4)
+    r1_1b = float(np.mean(i1b[:, 0] == gt[:, 0]))
+    assert r1_1b >= 0.90, f"Local-APL 1-bit prefilter R@1 too low: {r1_1b:.3f}"
+
+    # E8-240 residual rerank with Local-APL
+    ie8, _ = idx_all.search_batch(q, top_k=10, nprobe=8, rerank_k=64, n_threads=4)
+    r10_e8 = float(np.mean([len(set(ie8[j]) & set(gt[j])) / 10.0 for j in range(Qn)]))
+    assert r10_e8 >= r10_4b - 0.005, f"Local-APL E8 rerank regressed: 4b={r10_4b:.4f}, E8={r10_e8:.4f}"
+
+    # Streaming bitwise invariance (chunked add vs one-shot add)
+    idx_stream = SphericalIVFIndex(D, nlist=C, metric="cosine", use_apl=True, local_apl=True,
+                                   build_1bit=True, build_e8_residual=True, seed=77)
+    idx_stream.train(db, n_iters=15)
+    idx_stream.add(db[:1337], n_threads=4)
+    idx_stream.add(db[1337:2801], n_threads=2)
+    idx_stream.add(db[2801:], n_threads=4)
+    is4, ss4 = idx_stream.search_batch(q, top_k=10, nprobe=8, n_threads=4)
+    assert np.array_equal(is4, i4) and np.allclose(ss4, s4, atol=0.0), "Local-APL streaming not bitwise invariant!"
+
+    # Save / Load round-trip for Local-APL AND legacy Global-APL
+    with tempfile.TemporaryDirectory() as td:
+        p_loc = Path(td) / "ivf_local"
+        idx_all.save(p_loc)
+        loaded_loc = SphericalIVFIndex.load(p_loc)
+        assert loaded_loc.local_apl is True
+        il4, sl4 = loaded_loc.search_batch(q, top_k=10, nprobe=8, n_threads=4)
+        assert np.array_equal(il4, i4) and np.allclose(sl4, s4, atol=0.0)
+
+        idx_glob = SphericalIVFIndex(D, nlist=C, metric="cosine", use_apl=True, local_apl=False, seed=77)
+        idx_glob.train(db, n_iters=15)
+        idx_glob.add(db, n_threads=4)
+        assert idx_glob.local_apl is False
+        ig4, sg4 = idx_glob.search_batch(q, top_k=10, nprobe=8, n_threads=4)
+        p_glob = Path(td) / "ivf_global"
+        idx_glob.save(p_glob)
+        loaded_glob = SphericalIVFIndex.load(p_glob)
+        assert loaded_glob.local_apl is False
+        igl4, sgl4 = loaded_glob.search_batch(q, top_k=10, nprobe=8, n_threads=4)
+        assert np.array_equal(igl4, ig4) and np.allclose(sgl4, sg4, atol=0.0)
+
+    # 2. Extreme MIPS (1e-5 & 1e6 scales), zero vector, zero query, FP16 rerank, 2-block 1408d
+    for scale in (1e-5, 1e6):
+        D2 = 1408
+        X2 = _make_cone_dataset(600, D2, seed=99)
+        norms = np.linspace(0.5, 2.0, 600, dtype=np.float32) * np.float32(scale)
+        X2 = (X2 * norms[:, None]).astype(np.float32)
+        X2[0] = 0.0  # zero vector edge case
+        ivf_m = SphericalIVFIndex(D2, nlist=8, metric="mips", use_apl=True, local_apl=True,
+                                  build_fp16_rerank=True, seed=55)
+        ivf_m.train(X2)
+        ivf_m.add(X2, n_threads=4)
+        q_m = (X2[550] / np.linalg.norm(X2[550]) * np.float32(scale)).astype(np.float32)
+        gt_m = int(np.argmax(X2 @ q_m))
+        im_4, sm_4 = ivf_m.search(q_m, top_k=5, nprobe=8)
+        im_16, sm_16 = ivf_m.search(q_m, top_k=5, nprobe=8, rerank_k=32)
+        assert np.all(np.isfinite(sm_4)) and np.all(np.isfinite(sm_16))
+        assert int(im_16[0]) == gt_m, f"Local-APL MIPS scale={scale} FP16 top-1 mismatch: {im_16[0]} vs {gt_m}"
+        assert gt_m in set(im_4[:3].tolist()), f"Local-APL MIPS scale={scale} 4-bit missed top-3: {im_4} vs {gt_m}"
+        # Zero query must produce finite 0 scores without NaN/Inf
+        iz, sz = ivf_m.search(np.zeros(D2, dtype=np.float32), top_k=5, nprobe=4)
+        assert len(iz) == 5 and np.all(np.isfinite(sz)) and np.allclose(sz, 0.0, atol=1e-6)
+
+    print(f"[PASS] Local-APL IVF complete audit (R@1={r1_4b:.3f}, R@10={r10_4b:.3f}, E8={r10_e8:.3f}, 1b={r1_1b:.3f}, streaming, CRC, MIPS 1e-5..1e6, 2-block 1408d)")
+
+
 if __name__ == "__main__":
     test_prepared_query_numerical_parity()
     test_ivf_and_hnsw_save_load_crc_and_mips()
+    test_local_apl_ivf_complete()
     test_vibe_adapter_and_config_yaml()
     test_ann_benchmarks_adapter()
     test_vectordbbench_client_multiprocess_and_abc()

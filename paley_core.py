@@ -103,14 +103,17 @@ def _gf9_jacobsthal() -> np.ndarray:
         for a, b in elems
         if not (a == 0 and b == 0)
     }
-    assert len(squares) == 4
+    if len(squares) != 4:
+        raise RuntimeError(f"GF(9) expected 4 non-zero squares, got {len(squares)}")
     Q = np.zeros((9, 9), dtype=np.int32)
     for i, (a1, b1) in enumerate(elems):
         for j, (a2, b2) in enumerate(elems):
             if i != j:
                 Q[i, j] = 1 if (((a1 - a2) % 3, (b1 - b2) % 3) in squares) else -1
-    assert np.array_equal(Q, Q.T)
-    assert np.array_equal(Q @ Q, 9 * np.eye(9, dtype=np.int32) - np.ones((9, 9), dtype=np.int32))
+    if not np.array_equal(Q, Q.T):
+        raise RuntimeError("GF(9) Jacobsthal matrix Q is not symmetric")
+    if not np.array_equal(Q @ Q, 9 * np.eye(9, dtype=np.int32) - np.ones((9, 9), dtype=np.int32)):
+        raise RuntimeError("GF(9) Jacobsthal matrix Q failed Q^2 = 9I - J")
     return Q
 
 
@@ -126,14 +129,17 @@ def _gf25_jacobsthal() -> np.ndarray:
         for a, b in elems
         if not (a == 0 and b == 0)
     }
-    assert len(squares) == 12
+    if len(squares) != 12:
+        raise RuntimeError(f"GF(25) expected 12 non-zero squares, got {len(squares)}")
     Q = np.zeros((25, 25), dtype=np.int32)
     for i, (a1, b1) in enumerate(elems):
         for j, (a2, b2) in enumerate(elems):
             if i != j:
                 Q[i, j] = 1 if (((a1 - a2) % 5, (b1 - b2) % 5) in squares) else -1
-    assert np.array_equal(Q, Q.T)
-    assert np.array_equal(Q @ Q, 25 * np.eye(25, dtype=np.int32) - np.ones((25, 25), dtype=np.int32))
+    if not np.array_equal(Q, Q.T):
+        raise RuntimeError("GF(25) Jacobsthal matrix Q is not symmetric")
+    if not np.array_equal(Q @ Q, 25 * np.eye(25, dtype=np.int32) - np.ones((25, 25), dtype=np.int32)):
+        raise RuntimeError("GF(25) Jacobsthal matrix Q failed Q^2 = 25I - J")
     return Q
 
 
@@ -172,8 +178,10 @@ def build_paley2_matrix(m: int) -> np.ndarray:
     C[0, 1:] = 1
     C[1:, 0] = 1
     C[1:, 1:] = Q
-    assert np.array_equal(C, C.T)
-    assert np.array_equal(C @ C, q * np.eye(n, dtype=np.int32))
+    if not np.array_equal(C, C.T):
+        raise RuntimeError(f"Paley conference matrix C_{n} is not symmetric")
+    if not np.array_equal(C @ C, q * np.eye(n, dtype=np.int32)):
+        raise RuntimeError(f"Paley conference matrix C_{n} failed C^2 = qI")
 
     B0 = np.array([[1, -1], [-1, -1]], dtype=np.int32)
     Bp = np.array([[1, 1], [1, -1]], dtype=np.int32)
@@ -185,8 +193,10 @@ def build_paley2_matrix(m: int) -> np.ndarray:
             v = C[i, j]
             H[2 * i : 2 * i + 2, 2 * j : 2 * j + 2] = B0 if v == 0 else (Bp if v == 1 else Bm)
 
-    assert np.array_equal(H, H.T), f"H_{m} not symmetric!"
-    assert np.array_equal(H @ H, m * np.eye(m, dtype=np.int32)), f"H_{m} not self-inverse Hadamard!"
+    if not np.array_equal(H, H.T):
+        raise RuntimeError(f"H_{m} not symmetric!")
+    if not np.array_equal(H @ H, m * np.eye(m, dtype=np.int32)):
+        raise RuntimeError(f"H_{m} not self-inverse Hadamard!")
     out = (H.astype(np.float32) / math.sqrt(m)).astype(np.float32)
     out.setflags(write=False)
     return out
@@ -488,7 +498,8 @@ def encode_spherical_s63_sg64(
     """Exact Cuckoo v2 S63 4-bit codec with per-block (sg=64) FP16 scale (4.25 bits/dim)."""
     Xn, norms = _normalize_rows(X)
     N, D = Xn.shape
-    assert D % group_size == 0
+    if group_size <= 0 or D % group_size != 0:
+        raise ValueError(f"Dimension D={D} must be divisible by positive group_size={group_size}")
     Y = paley2_transform(Xn, use_sign_flip=use_sign_flip, seed=seed)
     Yg = Y.reshape(N, D // group_size, group_size)
     sc = np.max(np.abs(Yg), axis=-1, keepdims=True)
@@ -553,7 +564,8 @@ def build_e8_roots() -> np.ndarray:
                 roots[idx, i] = inv_s2 if (sb & 2) == 0 else -inv_s2
                 roots[idx, j] = inv_s2 if (sb & 1) == 0 else -inv_s2
                 idx += 1
-    assert idx == 112
+    if idx != 112:
+        raise RuntimeError(f"Expected 112 D8 integer roots, built {idx}")
     for m in range(128):
         neg_cnt = 0
         for b in range(7):
@@ -562,7 +574,8 @@ def build_e8_roots() -> np.ndarray:
             roots[idx, b] = -inv_s8 if is_neg else inv_s8
         roots[idx, 7] = -inv_s8 if (neg_cnt % 2 == 1) else inv_s8
         idx += 1
-    assert idx == 240
+    if idx != 240:
+        raise RuntimeError(f"Expected 240 E8 roots, built {idx}")
     roots.setflags(write=False)
     return roots
 
@@ -573,7 +586,8 @@ def run_self_test() -> None:
     all_mult32 = [32 * k for k in range(1, 257)]
     for d in all_mult32:
         plan = decompose_paley2(d)
-        assert sum(m * p for m, p in plan) == d
+        if sum(m * p for m, p in plan) != d:
+            raise RuntimeError(f"Paley decomposition length mismatch for d={d}: {plan}")
     print(f"  Verified 0% padding decomposition on {len(all_mult32)}/{len(all_mult32)} multiples of 32 (32..8192)!")
 
     for D in (384, 512, 768, 1024, 1280, 1408, 1536, 1664, 2560, 3072, 3584, 4096, 5120):
@@ -585,7 +599,8 @@ def run_self_test() -> None:
         if len(plan) == 1:
             # Single-block pure Paley-II is strictly involutive (Q_D == Q_D^T)!
             X_self = paley2_transform(Y, use_sign_flip=False)
-            assert float(np.max(np.abs(X - X_self))) < 1e-4
+            if float(np.max(np.abs(X - X_self))) >= 1e-4:
+                raise RuntimeError(f"Single-block involution failed for D={D}")
         err_inv = float(np.max(np.abs(X - X_rec)))
         Yq = paley2_transform(Q, use_sign_flip=True)
         Yx = paley2_transform(X, use_sign_flip=True)
@@ -596,8 +611,10 @@ def run_self_test() -> None:
             f"  D={D:4d} ({desc:22s}) | pad=0 (vs FWHT +{100*pad_std/D:4.1f}%) "
             f"| max|Q^-1 Q X - X|={err_inv:.2e} | max|<Qq,Qx>-<q,x>|={err_ip:.2e}"
         )
-        assert err_inv < 1e-4, f"Inverse failed for D={D}: {err_inv}"
-        assert err_ip < 1e-3, f"Inner product failed for D={D}: {err_ip}"
+        if err_inv >= 1e-4:
+            raise RuntimeError(f"Inverse failed for D={D}: {err_inv}")
+        if err_ip >= 1e-3:
+            raise RuntimeError(f"Inner product failed for D={D}: {err_ip}")
     print("ALL PALEY-II MATHEMATICAL INVARIANTS PASSED 100%!")
 
 

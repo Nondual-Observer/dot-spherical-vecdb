@@ -44,13 +44,13 @@ This layout yields two direct properties:
 
 ## 4. Single-Register Zero-Unpack SIMD and 1-Bit -> 4-Bit Cascade
 
-In [`sph_vecdb_neon.cpp`](../sph_vecdb_neon.cpp), all 16 Lloyd-Max centroids are quantized to signed `int8` (`kLloyd4LutI8 = [-126, -95, ..., +126]`) and stay resident inside a single 128-bit SIMD register. The rotated query $Q_D q$ is quantized to `int8` and split into even/odd lanes so the inner loop multiplies packed nibbles directly without unpacking to FP16 or FP32:
+In [`include/dot_sph/simd_kernels.hpp`](../include/dot_sph/simd_kernels.hpp), all 16 Lloyd-Max centroids are quantized to signed `int8` (`kLloyd4LutI8 = [-126, -95, ..., +126]`) and stay resident inside a single 128-bit SIMD register. The rotated query $Q_D q$ is quantized to `int8` and split into even/odd lanes so the inner loop multiplies packed nibbles directly without unpacking to FP16 or FP32:
 
 - **ARM64 NEON (`arm64_neon_sdot`):** table lookup via `vqtbl1q_s8` + 4-way dot accumulation via `vdotq_s32` (ARMv8.2 SDOT) and native `__fp16` loads.
 - **x86_64 AVX2 (`x86_64_avx2_pshufb`):** lookup via `_mm256_shuffle_epi8`, integer accumulation via `_mm256_maddubs_epi16`, hardware F16C conversion, and POPCNT.
 - **Portable C++17 (`portable_cpp17`):** bit-exact integer reference path for any architecture.
 
-For million-vector scale, [`sph_index_ext.hpp`](../sph_index_ext.hpp) adds three complementary acceleration mechanisms on top of the same `dot_sph4_i8` kernel:
+For million-vector scale, [`include/dot_sph/ivf_index.hpp`](../include/dot_sph/ivf_index.hpp) and [`include/dot_sph/hnsw_index.hpp`](../include/dot_sph/hnsw_index.hpp) add three complementary acceleration mechanisms on top of the same `dot_sph4_i8` / `dot_sph4_2v_4q` kernels:
 - **1-bit-to-4-bit cascade:** a 1-bit sign index (`popcount` / `vcntq_u8`, 194 MB for 1M 1536d vectors) shortlists $M$ candidates (500 – 2000) before 4-bit SIMD scoring.
 - **IVF-Paley4 and HNSW-Paley4 (`SphIvfIndex`, `SphHnswIndex`):** spherical inverted lists and a multi-layer proximity graph constructed directly on packed 4-bit codes in transverse polar-cone (APL) space, with optional 1.00-bit/dim $E_8$-240 lattice residual or 16-bit top-$R$ reranking and FNV-1a checksummed binary persistence (`SVDBIVF2` / `SVDBHNS2`).
 

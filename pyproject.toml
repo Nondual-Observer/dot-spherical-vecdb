@@ -1,0 +1,44 @@
+# DOT Spherical VecDB PEP 517/621 Packaging Configuration
+# License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
+# No patent license is granted for commercial use.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dot-spherical-vecdb"
+version = "2.3.0"
+description = "Dataset-Free Zero-Padding Non-Power-of-Two Paley Type-II 4-Bit Spherical Vector Database Engine (C++17 + C99 ABI)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "LicenseRef-DOT-Spherical-VecDB-Non-Commercial-Research-1.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Igor M. Zhuk" }
+]
+keywords = ["vector-database", "ann", "hnsw", "ivf", "paley", "spherical-quantization", "simd", "e8-lattice"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database :: Database Engines/Servers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.23",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyyaml>=6.0",
+    "pytest>=7.0",
+]
+vectordbbench = [
+    "pydantic>=2.0",
+    "click>=8.0",
+]
+
+[tool.setuptools]
+py-modules = ["paley_core", "spherical_index", "benchmark_cli"]
