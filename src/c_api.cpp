@@ -989,12 +989,16 @@ DOT_SPH_API void sph_e8_encode_residuals(
                 const uint8_t* p4 = packed4 + static_cast<size_t>(i) * half;
                 const float reff = (std::isfinite(r_eff_f32[i]) && r_eff_f32[i] > 0.0f) ? r_eff_f32[i] : 0.0f;
                 const float a_u = (std::isfinite(alpha_unit_f32[i]) ? alpha_unit_f32[i] : 0.0f) * dot_sph::kLutI8InvScale;
+                float dot_cc = 0.0f;
                 for (int32_t j = 0; j < half; ++j) {
                     uint8_t b = p4[j];
                     float y0 = std::isfinite(y[2 * j]) ? y[2 * j] : 0.0f;
                     float y1 = std::isfinite(y[2 * j + 1]) ? y[2 * j + 1] : 0.0f;
-                    res[static_cast<size_t>(2 * j)]     = y0 - a_u * static_cast<float>(dot_sph::kLloyd4LutI8[b & 0x0F]);
-                    res[static_cast<size_t>(2 * j + 1)] = y1 - a_u * static_cast<float>(dot_sph::kLloyd4LutI8[b >> 4]);
+                    float c0 = static_cast<float>(dot_sph::kLloyd4LutI8[b & 0x0F]);
+                    float c1 = static_cast<float>(dot_sph::kLloyd4LutI8[b >> 4]);
+                    res[static_cast<size_t>(2 * j)]     = y0 - a_u * c0;
+                    res[static_cast<size_t>(2 * j + 1)] = y1 - a_u * c1;
+                    dot_cc += (c0 * c0 + c1 * c1) * (dot_sph::kLutI8InvScale * dot_sph::kLutI8InvScale);
                 }
                 uint8_t* dst = out_e8_codes + static_cast<size_t>(i) * n_blk;
                 float sum_dot = 0.0f;
@@ -1003,7 +1007,11 @@ DOT_SPH_API void sph_e8_encode_residuals(
                     dst[blk] = dot_sph::e8_nearest_root_8d(res.data() + (blk << 3), dv);
                     sum_dot += dv;
                 }
-                out_e8_alpha[i] = dot_sph::f32_to_fp16_bits_clamped((sum_dot / static_cast<float>(n_blk)) * reff);
+                const float dot_ce = dot_sph::e8_dot_packed4(dst, p4, n_blk);
+                const float e8_perp_norm2 = (dot_cc > 1e-12f)
+                    ? std::max(0.25f * static_cast<float>(n_blk), static_cast<float>(n_blk) - (dot_ce * dot_ce) / dot_cc)
+                    : static_cast<float>(n_blk);
+                out_e8_alpha[i] = dot_sph::f32_to_fp16_bits_clamped((sum_dot / e8_perp_norm2) * reff);
             }
         });
     } catch (...) {}

@@ -1503,6 +1503,124 @@ static void test_c7_rerank_boundary_and_metadata_abi() {
 
     std::printf("  [PASS] C7 Rerank Boundary (rerank_k == top_k across Flat/IVF-QM/IVF-LM/HNSW) & C99 Seed/SignMode ABI\n");
 }
+
+static void test_v231_orth_e8_tight_clusters() {
+    CHECK_TRUE(std::strcmp(dot_sph_version(), "2.3.1") == 0, "C99 ABI version must be 2.3.1");
+
+    auto run_tight_cluster_case = [](int32_t D) {
+        uint64_t rng = 0x517CC1B727220A95ULL ^ static_cast<uint64_t>(D);
+        const int32_t n_centers = 8;
+        const int32_t N = 800;
+        const int32_t nq = 40;
+        std::vector<float> centers(static_cast<size_t>(n_centers) * D);
+        for (int32_t c = 0; c < n_centers * D; ++c) {
+            rng = splitmix64(rng);
+            centers[static_cast<size_t>(c)] = -10.0f + 20.0f * (static_cast<float>(rng >> 40) / 16777216.0f);
+        }
+        auto gen_rows = [&](int32_t cnt) {
+            std::vector<float> M(static_cast<size_t>(cnt) * D);
+            for (int32_t i = 0; i < cnt; ++i) {
+                rng = splitmix64(rng);
+                int32_t cid = static_cast<int32_t>(rng % static_cast<uint64_t>(n_centers));
+                for (int32_t j = 0; j < D; ++j) {
+                    M[static_cast<size_t>(i) * D + j] = centers[static_cast<size_t>(cid) * D + j] + rand_normal_approx(rng);
+                }
+            }
+            return M;
+        };
+        std::vector<float> X = gen_rows(N);
+        std::vector<float> Q = gen_rows(nq);
+
+        // Compute exact top-10 ground truth cosine neighbors
+        const int32_t K = 10;
+        std::vector<std::vector<int32_t>> gt(static_cast<size_t>(nq), std::vector<int32_t>(static_cast<size_t>(K)));
+        for (int32_t q = 0; q < nq; ++q) {
+            double qn2 = 0.0;
+            for (int32_t j = 0; j < D; ++j) qn2 += static_cast<double>(Q[static_cast<size_t>(q) * D + j]) * Q[static_cast<size_t>(q) * D + j];
+            double qinv = 1.0 / std::sqrt(qn2);
+            std::vector<std::pair<double, int32_t>> scores(static_cast<size_t>(N));
+            for (int32_t i = 0; i < N; ++i) {
+                double d = 0.0, xn2 = 0.0;
+                for (int32_t j = 0; j < D; ++j) {
+                    double xv = X[static_cast<size_t>(i) * D + j];
+                    d += xv * static_cast<double>(Q[static_cast<size_t>(q) * D + j]);
+                    xn2 += xv * xv;
+                }
+                scores[static_cast<size_t>(i)] = {d * qinv / std::sqrt(xn2), i};
+            }
+            std::partial_sort(scores.begin(), scores.begin() + K, scores.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (int32_t k = 0; k < K; ++k) gt[static_cast<size_t>(q)][static_cast<size_t>(k)] = scores[static_cast<size_t>(k)].second;
+        }
+
+        auto calc_recall = [&](const std::vector<int64_t>& ids) {
+            int32_t hits = 0;
+            for (int32_t q = 0; q < nq; ++q) {
+                for (int32_t k = 0; k < K; ++k) {
+                    int64_t pid = ids[static_cast<size_t>(q) * K + k];
+                    for (int32_t g : gt[static_cast<size_t>(q)]) {
+                        if (pid == g) { ++hits; break; }
+                    }
+                }
+            }
+            return static_cast<double>(hits) / static_cast<double>(nq * K);
+        };
+
+        std::vector<int64_t> ids4(static_cast<size_t>(nq) * K), ids8(static_cast<size_t>(nq) * K);
+        std::vector<float> sc4(static_cast<size_t>(nq) * K), sc8(static_cast<size_t>(nq) * K);
+
+        // 1. Flat + Orth-E8 must beat Flat 4b decisively on tight clusters (previously dropped -22 pp!)
+        FlatIndex flt;
+        CHECK_TRUE(flt.init(D, Metric::kCosine, kFlagUseApl | kFlagHasE8) == Status::kOk, "orth flat init");
+        CHECK_TRUE(flt.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "orth flat add");
+        CHECK_TRUE(flt.search_raw(Q.data(), nq, K, 0, 0, nullptr, 0, 2, ids4.data(), sc4.data()) == Status::kOk, "orth flat 4b");
+        CHECK_TRUE(flt.search_raw(Q.data(), nq, K, 0, 80, nullptr, 0, 2, ids8.data(), sc8.data()) == Status::kOk, "orth flat e8");
+        const double r_f4 = calc_recall(ids4), r_f8 = calc_recall(ids8);
+        CHECK_TRUE(r_f8 >= r_f4 + 0.10, "Flat Orth+E8 must gain >= +10 pp on tight clusters");
+
+        // 2. HNSW + Orth-E8 must also beat HNSW 4b decisively on tight clusters
+        HnswIndex hns;
+        CHECK_TRUE(hns.init(D, 16, 128, Metric::kCosine, kFlagUseApl | kFlagHasE8) == Status::kOk, "orth hnsw init");
+        CHECK_TRUE(hns.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "orth hnsw add");
+        CHECK_TRUE(hns.search_raw(Q.data(), nq, K, 128, 0, nullptr, 0, 2, ids4.data(), sc4.data()) == Status::kOk, "orth hnsw 4b");
+        CHECK_TRUE(hns.search_raw(Q.data(), nq, K, 128, 128, nullptr, 0, 2, ids8.data(), sc8.data()) == Status::kOk, "orth hnsw e8");
+        const double r_h4 = calc_recall(ids4), r_h8 = calc_recall(ids8);
+        CHECK_TRUE(r_h8 >= r_h4 + 0.10, "HNSW Orth+E8 must gain >= +10 pp on tight clusters");
+
+        // 3. IVF Global-APL (!local_apl) + Orth-E8: gain >= +10 pp AND exact Query-Major == List-Major parity!
+        IvfIndex ivfg;
+        CHECK_TRUE(ivfg.init(D, 16, Metric::kCosine, kFlagUseApl | kFlagHasE8) == Status::kOk, "orth ivf-g init");
+        CHECK_TRUE(ivfg.train_raw(X.data(), N, 8, 2) == Status::kOk, "orth ivf-g train");
+        CHECK_TRUE(ivfg.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "orth ivf-g add");
+        CHECK_TRUE(ivfg.search_raw(Q.data(), nq, K, 8, 0, 0, nullptr, 0, 2, ids4.data(), sc4.data()) == Status::kOk, "orth ivf-g 4b");
+        CHECK_TRUE(ivfg.search_raw(Q.data(), nq, K, 8, 0, 80, nullptr, 0, 2, ids8.data(), sc8.data()) == Status::kOk, "orth ivf-g e8 LM");
+        const double r_ig4 = calc_recall(ids4), r_ig8 = calc_recall(ids8);
+        CHECK_TRUE(r_ig8 >= r_ig4 + 0.10, "IVF Global-APL Orth+E8 must gain >= +10 pp on tight clusters");
+        // Verify exact Query-Major (nq=1) == List-Major (nq=40) parity on Global-APL+E8
+        std::vector<int64_t> qm_ids(static_cast<size_t>(K));
+        std::vector<float> qm_sc(static_cast<size_t>(K));
+        for (int32_t q = 0; q < 8; ++q) {
+            CHECK_TRUE(ivfg.search_raw(Q.data() + static_cast<size_t>(q) * D, 1, K, 8, 0, 80, nullptr, 0, 1, qm_ids.data(), qm_sc.data()) == Status::kOk, "orth ivf-g e8 QM");
+            for (int32_t k = 0; k < K; ++k) {
+                CHECK_TRUE(qm_ids[static_cast<size_t>(k)] == ids8[static_cast<size_t>(q) * K + k], "IVF Global-APL Orth+E8 QM!=LM ID mismatch");
+                CHECK_TRUE(std::fabs(qm_sc[static_cast<size_t>(k)] - sc8[static_cast<size_t>(q) * K + k]) < 1e-5f, "IVF Global-APL Orth+E8 QM!=LM score mismatch");
+            }
+        }
+
+        // 4. IVF Local-APL + E8 remains strictly improved
+        IvfIndex ivfl;
+        CHECK_TRUE(ivfl.init(D, 16, Metric::kCosine, kFlagUseApl | kFlagLocalApl | kFlagHasE8) == Status::kOk, "orth ivf-l init");
+        CHECK_TRUE(ivfl.train_raw(X.data(), N, 8, 2) == Status::kOk, "orth ivf-l train");
+        CHECK_TRUE(ivfl.add_raw(X.data(), nullptr, N, 2) == Status::kOk, "orth ivf-l add");
+        CHECK_TRUE(ivfl.search_raw(Q.data(), nq, K, 8, 0, 0, nullptr, 0, 2, ids4.data(), sc4.data()) == Status::kOk, "orth ivf-l 4b");
+        CHECK_TRUE(ivfl.search_raw(Q.data(), nq, K, 8, 0, 80, nullptr, 0, 2, ids8.data(), sc8.data()) == Status::kOk, "orth ivf-l e8");
+        CHECK_TRUE(calc_recall(ids8) >= calc_recall(ids4), "IVF Local-APL+E8 must not regress vs 4b");
+    };
+
+    run_tight_cluster_case(20);
+    run_tight_cluster_case(128);
+    std::printf("  [PASS] v2.3.1 Gram-Schmidt Orth+E8 Tight Clusters (d=20, d=128: Flat/HNSW/IVF-Global/IVF-Local + QM==LM)\n");
+}
 #endif
 
 int main() {
@@ -1521,6 +1639,7 @@ int main() {
     test_deep_boundary_and_edge_effects();
     test_neon_deep_audit_regressions();
     test_c7_rerank_boundary_and_metadata_abi();
+    test_v231_orth_e8_tight_clusters();
     std::printf("=== ALL STAGE 1 + STAGE 2 C++17 ENGINE & CONCURRENCY GATES PASSED 100%% ===\n");
 #else
     std::printf("=== ALL STAGE 1 C++17 GATES PASSED 100%% ===\n");

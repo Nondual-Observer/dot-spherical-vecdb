@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dot-spherical-vecdb"
-version = "2.3.0"
+version = "2.3.1"
 description = "Dataset-Free Zero-Padding Non-Power-of-Two Paley Type-II 4-Bit Spherical Vector Database Engine (C++17 + C99 ABI)"
 readme = "README.md"
 requires-python = ">=3.9"

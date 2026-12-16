@@ -8,7 +8,7 @@
 > **Related Release:** [Cuckoo v2 (Qwen3.8-27B)](https://github.com/Nondual-Observer/cuckoo-v2)  
 > **Patent Pending (FIPS, RU):** Application No. 2026138011 (priority date December 6, 2026). **No patent license is granted for commercial use.**
 
-**DOT Spherical VecDB v2.3.0** is a training-free, zero-padding 4-bit spherical vector codec and standalone C++17 search engine with zero external C++ dependencies (ARM64 NEON, x86_64 AVX2, and bit-exact portable C++17 behind a 73-symbol C99 ABI). It provides three pure-CPU search tiers (flat, IVF, and HNSW), 64-byte aligned zero-copy `mmap` persistence (`SVDB3`), and ready adapters for VIBE, VectorDBBench, ann-benchmarks, and SISAP.
+**DOT Spherical VecDB v2.3.1** is a training-free, zero-padding 4-bit spherical vector codec and standalone C++17 search engine with zero external C++ dependencies (ARM64 NEON, x86_64 AVX2, Windows MSVC, and bit-exact portable C++17 behind a 73-symbol C99 ABI). It provides three pure-CPU search tiers (flat, IVF, and HNSW), Gram-Schmidt orthogonalized 1-bit $E_8$-240 residual reranking, 64-byte aligned zero-copy `mmap` persistence (`SVDB3`), and ready adapters for VIBE, VectorDBBench, ann-benchmarks, and SISAP.
 
 - **Zero padding on 256 widths up to 8192:** Paley Type-II orthogonal matrices ($H_{12}, H_{20}, H_{52}$ and a two-block seam) cover 384, 768, 1536, 2560, 3072, 5120, and 8192 with 0% padding waste (saving 25% to 37.5% RAM over dyadic $2^k$ Hadamard transforms).
 - **Compressed-domain speed and polar-cone recall:** all 16 spherical levels sit in one 128-bit SIMD register with zero float unpacking; polar-cone unwarping lifts raw 4-bit recall on real embeddings by 2 – 9 percentage points, and optional 1-bit $E_8$-240 residuals reach 97.3 – 97.5%.

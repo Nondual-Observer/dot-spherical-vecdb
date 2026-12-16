@@ -1,9 +1,9 @@
-# DOT Spherical VecDB (v2.3.0 / SVDB3 Modular C++17 + C99 ABI Engine)
+# DOT Spherical VecDB (v2.3.1 / SVDB3 Modular C++17 + C99 ABI Engine)
 # License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
 # No patent license is granted for commercial use.
 
 cmake_minimum_required(VERSION 3.16)
-project(dot_spherical_vecdb VERSION 2.3.0 LANGUAGES CXX C)
+project(dot_spherical_vecdb VERSION 2.3.1 LANGUAGES CXX C)
 
 option(SPH_PORTABLE "Force portable C++17 integer kernel without SIMD intrinsics" OFF)
 option(SPH_BUILD_TESTS "Build standalone C++17 engine & concurrency test suite" ON)

@@ -157,6 +157,65 @@ inline float e8_dot_vec(const uint8_t* __restrict__ codes, const float* __restri
     return s;
 }
 
+// Exact dot product `<c4, e8>` between decoded 4-bit Lloyd-Max codeword `c4` and E8 residual `e8`.
+inline float e8_dot_packed4(
+    const uint8_t* __restrict__ e8_codes,
+    const uint8_t* __restrict__ p4,
+    int32_t n_blk
+) noexcept {
+    const auto& roots = E8Tables::instance().roots;
+    float s_int = 0.0f;
+    for (int32_t b = 0; b < n_blk; ++b) {
+        const float* r = roots[e8_codes[b]];
+        const uint8_t* pb = p4 + (b << 2);
+        const uint8_t b0 = pb[0], b1 = pb[1], b2 = pb[2], b3 = pb[3];
+        s_int += static_cast<float>(kLloyd4LutI8[b0 & 0x0F]) * r[0]
+               + static_cast<float>(kLloyd4LutI8[b0 >> 4])   * r[1]
+               + static_cast<float>(kLloyd4LutI8[b1 & 0x0F]) * r[2]
+               + static_cast<float>(kLloyd4LutI8[b1 >> 4])   * r[3]
+               + static_cast<float>(kLloyd4LutI8[b2 & 0x0F]) * r[4]
+               + static_cast<float>(kLloyd4LutI8[b2 >> 4])   * r[5]
+               + static_cast<float>(kLloyd4LutI8[b3 & 0x0F]) * r[6]
+               + static_cast<float>(kLloyd4LutI8[b3 >> 4])   * r[7];
+    }
+    return s_int * kLutI8InvScale;
+}
+
+// Zero-byte Gram-Schmidt orthogonalization term `(<c4, e8> / ||c4||^2) * <q_rot, c4>`
+// eliminating non-orthogonal E8 leakage onto the 4-bit base codeword `c4` on tight clusters.
+inline float e8_orth_corr_packed4(
+    const uint8_t* __restrict__ e8_codes,
+    const uint8_t* __restrict__ p4,
+    const float* __restrict__ q_rot,
+    int32_t n_blk
+) noexcept {
+    const auto& roots = E8Tables::instance().roots;
+    float sum_ce = 0.0f;
+    float sum_cc = 0.0f;
+    float sum_qc = 0.0f;
+    for (int32_t b = 0; b < n_blk; ++b) {
+        const float* r  = roots[e8_codes[b]];
+        const float* qb = q_rot + (b << 3);
+        const uint8_t* pb = p4 + (b << 2);
+        const uint8_t b0 = pb[0], b1 = pb[1], b2 = pb[2], b3 = pb[3];
+        const float c0 = static_cast<float>(kLloyd4LutI8[b0 & 0x0F]);
+        const float c1 = static_cast<float>(kLloyd4LutI8[b0 >> 4]);
+        const float c2 = static_cast<float>(kLloyd4LutI8[b1 & 0x0F]);
+        const float c3 = static_cast<float>(kLloyd4LutI8[b1 >> 4]);
+        const float c4 = static_cast<float>(kLloyd4LutI8[b2 & 0x0F]);
+        const float c5 = static_cast<float>(kLloyd4LutI8[b2 >> 4]);
+        const float c6 = static_cast<float>(kLloyd4LutI8[b3 & 0x0F]);
+        const float c7 = static_cast<float>(kLloyd4LutI8[b3 >> 4]);
+        sum_ce += c0 * r[0] + c1 * r[1] + c2 * r[2] + c3 * r[3]
+                + c4 * r[4] + c5 * r[5] + c6 * r[6] + c7 * r[7];
+        sum_cc += c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3
+                + c4 * c4 + c5 * c5 + c6 * c6 + c7 * c7;
+        sum_qc += c0 * qb[0] + c1 * qb[1] + c2 * qb[2] + c3 * qb[3]
+                + c4 * qb[4] + c5 * qb[5] + c6 * qb[6] + c7 * qb[7];
+    }
+    return (sum_cc > 1e-12f) ? ((sum_ce / sum_cc) * sum_qc) : 0.0f;
+}
+
 // -----------------------------------------------------------------------------
 // 2. APL Global Pole & Dynamic MIPS Scale Estimation (Pure C++17)
 // -----------------------------------------------------------------------------
@@ -618,7 +677,12 @@ inline void encode_global_batch_cpp(
                     dst[blk] = e8_nearest_root_8d(res_e8.data() + (blk << 3), dv);
                     sum_dot += dv;
                 }
-                out_e8_alpha[i] = f32_to_fp16_bits_clamped((sum_dot / static_cast<float>(nb1)) * reff);
+                // Gram-Schmidt orthogonalized E8 scale: project `e8` onto `c4^perp` so `<r, e8_perp> = <r, e8>`
+                const float dot_ce = e8_dot_packed4(dst, p4, nb1);
+                const float e8_perp_norm2 = (dot_cc > 1e-12f)
+                    ? std::max(0.25f * static_cast<float>(nb1), static_cast<float>(nb1) - (dot_ce * dot_ce) / dot_cc)
+                    : static_cast<float>(nb1);
+                out_e8_alpha[i] = f32_to_fp16_bits_clamped((sum_dot / e8_perp_norm2) * reff);
             }
         }
     });

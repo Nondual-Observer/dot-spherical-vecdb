@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spherical_index.py (v2.3.0: Clean Python SDK over Modular C++17 `SVDB3` C99 ABI)
+spherical_index.py (v2.3.1: Clean Python SDK over Modular C++17 `SVDB3` C99 ABI)
 ================================================================================
 Dataset-Free Non-Power-of-Two Paley Type-II 4-Bit Spherical Vector Database Engine:
   - SphericalIndex      : 4-bit Zero-Unpack Flat + 1b->4b Cascade + 2v x 4q Batch
@@ -39,7 +39,7 @@ from paley_core import (
     get_sign_flip,
 )
 
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 
 LIB_EXT = "dylib" if _sys.platform == "darwin" else ("dll" if _sys.platform == "win32" else "so")
 LIB_PATH = Path(__file__).parent / f"libsph_vecdb_neon.{LIB_EXT}"

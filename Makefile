@@ -1,4 +1,4 @@
-# DOT Spherical VecDB (v2.3.0 / SVDB3 Modular C++17 + C99 ABI Engine)
+# DOT Spherical VecDB (v2.3.1 / SVDB3 Modular C++17 + C99 ABI Engine)
 # License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
 # No patent license is granted for commercial use.
 

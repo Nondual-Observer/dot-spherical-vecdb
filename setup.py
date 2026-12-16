@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PEP 517 native C++17 shared-library builder for DOT Spherical VecDB (`v2.3.0 / SVDB3`).
+PEP 517 native C++17 shared-library builder for DOT Spherical VecDB (`v2.3.1 / SVDB3`).
 Compiles `src/c_api.cpp` into `libsph_vecdb_neon.{dylib,so,dll}` inside the wheel / editable install.
 
 License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).

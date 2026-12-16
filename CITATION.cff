@@ -6,7 +6,7 @@ authors:
   - family-names: "Zhuk"
     given-names: "Igor M."
     orcid: "https://orcid.org/0009-0003-1670-8388"
-version: "2.3.0"
+version: "2.3.1"
 date-released: "2026-12-16"
 url: "https://github.com/Nondual-Observer/dot-spherical-vecdb"
 repository-code: "https://github.com/Nondual-Observer/dot-spherical-vecdb"

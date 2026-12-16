@@ -40,7 +40,8 @@ namespace dot_sph {
 struct IvfCand {
     float score;
     int32_t id;
-    int32_t p_idx; // probe slot [0..probe_eff-1] for zero-byte Local-APL E8 cancellation
+    int32_t p_idx; // probe slot [0..probe_eff-1] for zero-byte Local-APL / Global-APL E8 cancellation
+    int32_t slot;  // in-cluster slot index for O(1) Global-APL `packed4` Gram-Schmidt orthogonalization
 };
 
 inline bool is_better_ivf_cand(const IvfCand& a, const IvfCand& b) noexcept {
@@ -56,9 +57,9 @@ struct IvfWorstOnTopCmp {
 
 using IvfQueue = std::priority_queue<IvfCand, std::vector<IvfCand>, IvfWorstOnTopCmp>;
 
-inline void push_ivf_cand(IvfQueue& pq, int32_t top_k, float sc, int32_t id, int32_t p_idx = -1) {
+inline void push_ivf_cand(IvfQueue& pq, int32_t top_k, float sc, int32_t id, int32_t p_idx = -1, int32_t slot = -1) {
     if (top_k <= 0 || std::isnan(sc)) return;
-    IvfCand c{sc, id, p_idx};
+    IvfCand c{sc, id, p_idx, slot};
     if (static_cast<int32_t>(pq.size()) < top_k) {
         pq.push(c);
     } else if (is_better_ivf_cand(c, pq.top())) {
@@ -1416,13 +1417,23 @@ private:
                 const uint8_t* e8_base = e8_codes.data();
                 const uint16_t* ae8_base = e8_alpha.data();
                 const float* c_base = centroids_rot.data();
+                const int32_t half = D >> 1;
                 for (const auto& c : cands) {
                     const uint8_t* e8_ptr = e8_base + static_cast<size_t>(c.id) * nb1;
                     float raw_dot = e8_dot_adc(e8_ptr, adc.data(), nb1);
-                    if (local_on && probe_table != nullptr && c.p_idx >= 0 && c.p_idx < probe_eff) {
+                    if (probe_table != nullptr && c.p_idx >= 0 && c.p_idx < probe_eff) {
                         const int32_t cid = probe_table[c.p_idx].second;
-                        const float p_c   = probe_table[c.p_idx].first;
-                        raw_dot -= p_c * e8_dot_vec(e8_ptr, c_base + static_cast<size_t>(cid) * D, nb1);
+                        if (local_on) {
+                            const float p_c = probe_table[c.p_idx].first;
+                            raw_dot -= p_c * e8_dot_vec(e8_ptr, c_base + static_cast<size_t>(cid) * D, nb1);
+                        } else if (c.slot >= 0) {
+                            const ClusterSpan sp = cluster_span(cid);
+                            if (c.slot < sp.len && sp.packed4 != nullptr) {
+                                raw_dot -= e8_orth_corr_packed4(
+                                    e8_ptr, sp.packed4 + static_cast<size_t>(c.slot) * half, q_rot, nb1
+                                );
+                            }
+                        }
                     }
                     float e8_sc = raw_dot * fp16_bits_to_f32(ae8_base[c.id]) * rq_perp;
                     push_topk_safe(final_pq, top_k, c.score + e8_sc, c.id);
@@ -1497,7 +1508,7 @@ private:
                     float sc = static_cast<float>(idot) * (fp16_bits_to_f32(sp.alpha4[s]) * gscale);
                     if (apl_on && sp.beta) sc += b_mul * fp16_bits_to_f32(sp.beta[s]);
                     if (!full || sc >= worst) {
-                        push_ivf_cand(pq, pool_k, sc, id, p_idx);
+                        push_ivf_cand(pq, pool_k, sc, id, p_idx, s);
                         full = (static_cast<int32_t>(pq.size()) >= pool_k);
                         if (full) worst = pq.top().score;
                     }
@@ -1534,7 +1545,7 @@ private:
                     int32_t idot = dot_sph4_i8(sp.packed4 + static_cast<size_t>(s) * half, q_lo_ptr, q_hi_ptr, half);
                     float sc = static_cast<float>(idot) * (fp16_bits_to_f32(sp.alpha4[s]) * gscale);
                     if (apl_on && sp.beta) sc += b_mul * fp16_bits_to_f32(sp.beta[s]);
-                    push_ivf_cand(pq, pool_k, sc, sp.ids[s], p_idx);
+                    push_ivf_cand(pq, pool_k, sc, sp.ids[s], p_idx, s);
                 }
                 return;
             }
@@ -1569,17 +1580,17 @@ private:
                     s2 += b_mul * fp16_bits_to_f32(sp.beta[s + 2]);
                     s3 += b_mul * fp16_bits_to_f32(sp.beta[s + 3]);
                 }
-                if (!full || s0 >= worst) { push_ivf_cand(pq, pool_k, s0, sp.ids[s + 0], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
-                if (!full || s1 >= worst) { push_ivf_cand(pq, pool_k, s1, sp.ids[s + 1], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
-                if (!full || s2 >= worst) { push_ivf_cand(pq, pool_k, s2, sp.ids[s + 2], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
-                if (!full || s3 >= worst) { push_ivf_cand(pq, pool_k, s3, sp.ids[s + 3], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                if (!full || s0 >= worst) { push_ivf_cand(pq, pool_k, s0, sp.ids[s + 0], p_idx, s + 0); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                if (!full || s1 >= worst) { push_ivf_cand(pq, pool_k, s1, sp.ids[s + 1], p_idx, s + 1); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                if (!full || s2 >= worst) { push_ivf_cand(pq, pool_k, s2, sp.ids[s + 2], p_idx, s + 2); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                if (!full || s3 >= worst) { push_ivf_cand(pq, pool_k, s3, sp.ids[s + 3], p_idx, s + 3); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
             }
             for (; s < sp.len; ++s) {
                 int32_t idot = dot_sph4_i8(sp.packed4 + static_cast<size_t>(s) * half, q_lo_ptr, q_hi_ptr, half);
                 float sc = static_cast<float>(idot) * (fp16_bits_to_f32(sp.alpha4[s]) * gscale);
                 if (apl_on && sp.beta) sc += b_mul * fp16_bits_to_f32(sp.beta[s]);
                 if (!full || sc >= worst) {
-                    push_ivf_cand(pq, pool_k, sc, sp.ids[s], p_idx);
+                    push_ivf_cand(pq, pool_k, sc, sp.ids[s], p_idx, s);
                     full = (static_cast<int32_t>(pq.size()) >= pool_k);
                     if (full) worst = pq.top().score;
                 }
@@ -1607,7 +1618,7 @@ private:
             });
             for (int32_t t = 0; t < T; ++t) {
                 for (const auto& item : locals[static_cast<size_t>(t)]) {
-                    push_ivf_cand(merged, pool_k, item.score, item.id, item.p_idx);
+                    push_ivf_cand(merged, pool_k, item.score, item.id, item.p_idx, item.slot);
                 }
             }
         }
@@ -1817,7 +1828,7 @@ private:
                             for (int k = 0; k < 4; ++k) {
                                 float sc = static_cast<float>(dots[r][k]) * (a * gscs[k]) + bmuls[k] * b;
                                 if (!full[k] || sc >= worst[k]) {
-                                    push_ivf_cand(*pqs[k], pool_k, sc, id, pidxs[k]);
+                                    push_ivf_cand(*pqs[k], pool_k, sc, id, pidxs[k], idx_s);
                                     full[k] = (static_cast<int32_t>(pqs[k]->size()) >= pool_k);
                                     if (full[k]) worst[k] = pqs[k]->top().score;
                                 }
@@ -1835,7 +1846,7 @@ private:
                             int32_t d = dot_sph4_i8(rp, qls[k], qhs[k], half);
                             float sc = static_cast<float>(d) * (a * gscs[k]) + bmuls[k] * b;
                             if (!full[k] || sc >= worst[k]) {
-                                push_ivf_cand(*pqs[k], pool_k, sc, id, pidxs[k]);
+                                push_ivf_cand(*pqs[k], pool_k, sc, id, pidxs[k], s);
                                 full[k] = (static_cast<int32_t>(pqs[k]->size()) >= pool_k);
                                 if (full[k]) worst[k] = pqs[k]->top().score;
                             }
@@ -1875,17 +1886,17 @@ private:
                             s2 += b_mul * fp16_bits_to_f32(sp.beta[s + 2]);
                             s3 += b_mul * fp16_bits_to_f32(sp.beta[s + 3]);
                         }
-                        if (!full || s0 >= worst) { push_ivf_cand(pq, pool_k, s0, sp.ids[s + 0], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
-                        if (!full || s1 >= worst) { push_ivf_cand(pq, pool_k, s1, sp.ids[s + 1], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
-                        if (!full || s2 >= worst) { push_ivf_cand(pq, pool_k, s2, sp.ids[s + 2], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
-                        if (!full || s3 >= worst) { push_ivf_cand(pq, pool_k, s3, sp.ids[s + 3], p_idx); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                        if (!full || s0 >= worst) { push_ivf_cand(pq, pool_k, s0, sp.ids[s + 0], p_idx, s + 0); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                        if (!full || s1 >= worst) { push_ivf_cand(pq, pool_k, s1, sp.ids[s + 1], p_idx, s + 1); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                        if (!full || s2 >= worst) { push_ivf_cand(pq, pool_k, s2, sp.ids[s + 2], p_idx, s + 2); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
+                        if (!full || s3 >= worst) { push_ivf_cand(pq, pool_k, s3, sp.ids[s + 3], p_idx, s + 3); full = (static_cast<int32_t>(pq.size()) >= pool_k); if (full) worst = pq.top().score; }
                     }
                     for (; s < sp.len; ++s) {
                         int32_t d = dot_sph4_i8(sp.packed4 + static_cast<size_t>(s) * half, ql, qh, half);
                         float sc = static_cast<float>(d) * (fp16_bits_to_f32(sp.alpha4[s]) * gsc);
                         if (apl_on && sp.beta) sc += b_mul * fp16_bits_to_f32(sp.beta[s]);
                         if (!full || sc >= worst) {
-                            push_ivf_cand(pq, pool_k, sc, sp.ids[s], p_idx);
+                            push_ivf_cand(pq, pool_k, sc, sp.ids[s], p_idx, s);
                             full = (static_cast<int32_t>(pq.size()) >= pool_k);
                             if (full) worst = pq.top().score;
                         }
@@ -1906,7 +1917,7 @@ private:
                     while (!src.empty()) {
                         const auto c = src.top();
                         src.pop();
-                        push_ivf_cand(merged, pool_k, c.score, c.id, c.p_idx);
+                        push_ivf_cand(merged, pool_k, c.score, c.id, c.p_idx, c.slot);
                     }
                 }
                 finalize_ivf_rerank_unlocked(

@@ -1,6 +1,6 @@
 /* include/dot_sph/c_api.h
  * =============================================================================
- * Pure C99 Public ABI for DOT Spherical VecDB Engine (`v2.3.0 / SVDB3`).
+ * Pure C99 Public ABI for DOT Spherical VecDB Engine (`v2.3.1 / SVDB3`).
  * Zero C++ types — directly usable from C99, C++, Python (`ctypes`), Rust, Go.
  *
  * License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).

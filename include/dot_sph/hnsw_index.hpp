@@ -1350,11 +1350,15 @@ private:
             } else if (has_e8() && q_rot != nullptr && e8_alpha.size() >= static_cast<size_t>(ntotal)) {
                 std::vector<float> adc(static_cast<size_t>(nb1) * 240);
                 e8_build_adc_lut(q_rot, edim, adc.data());
-                const uint8_t* c_base = e8_codes.data();
+                const uint8_t* c_base  = e8_codes.data();
                 const uint16_t* a_base = e8_alpha.data();
+                const uint8_t* p4_base = packed4.data();
+                const int32_t half     = edim >> 1;
                 for (const auto& c : cands) {
-                    float e8_sc = e8_dot_adc(c_base + static_cast<size_t>(c.second) * nb1, adc.data(), nb1)
-                                * fp16_bits_to_f32(a_base[c.second]) * rq_perp;
+                    const uint8_t* e8_ptr = c_base + static_cast<size_t>(c.second) * nb1;
+                    float raw_dot = e8_dot_adc(e8_ptr, adc.data(), nb1)
+                                  - e8_orth_corr_packed4(e8_ptr, p4_base + static_cast<size_t>(c.second) * half, q_rot, nb1);
+                    float e8_sc = raw_dot * fp16_bits_to_f32(a_base[c.second]) * rq_perp;
                     push_topk_safe(final_pq, top_k, c.first + e8_sc, c.second);
                 }
             } else {

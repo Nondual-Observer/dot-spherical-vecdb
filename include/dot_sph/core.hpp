@@ -1,6 +1,6 @@
 // include/dot_sph/core.hpp
 // =============================================================================
-// DOT Spherical VecDB Engine (v2.3.0 / SVDB3 Architecture)
+// DOT Spherical VecDB Engine (v2.3.1 / SVDB3 Architecture)
 // Core types, status codes, IEEE-754 binary16, SplitMix64, DualStore (RAM/mmap),
 // deterministic Top-K priority queues, and selectivity-aware BitsetView.
 //
@@ -24,9 +24,12 @@
 
 #if defined(_MSC_VER)
   #include <intrin.h>
+  #if !defined(__clang__) && !defined(__restrict__)
+    #define __restrict__ __restrict
+  #endif
 #endif
 
-#if !defined(SPH_FORCE_PORTABLE) && (defined(__aarch64__) || defined(_M_ARM64))
+#if !defined(SPH_FORCE_PORTABLE) && !defined(_MSC_VER) && (defined(__aarch64__) || defined(_M_ARM64))
   #ifndef SPH_BACKEND_NEON
     #define SPH_BACKEND_NEON 1
   #endif
@@ -50,7 +53,7 @@
 
 namespace dot_sph {
 
-inline constexpr const char* kEngineVersion = "2.3.0";
+inline constexpr const char* kEngineVersion = "2.3.1";
 
 inline const char* active_backend_name() noexcept {
 #if defined(SPH_BACKEND_NEON)
