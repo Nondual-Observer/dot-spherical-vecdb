@@ -344,16 +344,20 @@ public:
             const int64_t* eid = ext_ids.data();
             const int32_t lim = ntotal;
             if (n_ids > 16) {
-                std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
-                for (int32_t i = 0; i < lim; ++i) {
-                    if (id_set.find(eid[i]) != id_set.end()) {
-                        size_t w = static_cast<size_t>(i) >> 6;
-                        uint64_t m = 1ULL << (static_cast<uint32_t>(i) & 63u);
-                        if ((del[w] & m) == 0ULL) {
-                            del[w] |= m;
-                            ++removed;
+                try {
+                    std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
+                    for (int32_t i = 0; i < lim; ++i) {
+                        if (id_set.find(eid[i]) != id_set.end()) {
+                            size_t w = static_cast<size_t>(i) >> 6;
+                            uint64_t m = 1ULL << (static_cast<uint32_t>(i) & 63u);
+                            if ((del[w] & m) == 0ULL) {
+                                del[w] |= m;
+                                ++removed;
+                            }
                         }
                     }
+                } catch (const std::bad_alloc&) {
+                    return Status::kErrOutOfMem;
                 }
             } else {
                 for (int32_t i = 0; i < lim; ++i) {

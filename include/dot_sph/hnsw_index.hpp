@@ -384,13 +384,17 @@ public:
             const int64_t* eid = ext_ids.data();
             const int32_t lim = ntotal;
             if (n_ids > 16) {
-                std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
-                for (int32_t i = 0; i < lim; ++i) {
-                    if (id_set.find(eid[i]) != id_set.end()) {
-                        size_t w = static_cast<size_t>(i) >> 6;
-                        uint64_t m = 1ULL << (static_cast<uint32_t>(i) & 63u);
-                        if ((del[w] & m) == 0ULL) { del[w] |= m; ++removed; }
+                try {
+                    std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
+                    for (int32_t i = 0; i < lim; ++i) {
+                        if (id_set.find(eid[i]) != id_set.end()) {
+                            size_t w = static_cast<size_t>(i) >> 6;
+                            uint64_t m = 1ULL << (static_cast<uint32_t>(i) & 63u);
+                            if ((del[w] & m) == 0ULL) { del[w] |= m; ++removed; }
+                        }
                     }
+                } catch (const std::bad_alloc&) {
+                    return Status::kErrOutOfMem;
                 }
             } else {
                 for (int32_t i = 0; i < lim; ++i) {
@@ -753,6 +757,8 @@ private:
 
     // Transactional rollback log for strong exception safety on OOM during `add_raw` / `add_batch_encoded`.
     // Snapshots each pre-existing node `nb < base_id` BEFORE its first mutation so rollback is 100% noexcept.
+    // Uses zero-allocation `std::vector` + lazy `std::unique_ptr` members so `HnswTxnLog(base)` never allocates
+    // on the heap during construction (including on MSVC STL where `std::unordered_map()` allocates sentinel nodes).
     struct HnswTxnLog {
         struct L0Snap {
             uint8_t deg = 0;
@@ -761,21 +767,28 @@ private:
         };
         int32_t base_id = 0;
         std::mutex mtx;
-        std::unordered_map<int32_t, L0Snap> l0_snaps;
-        std::unordered_map<uint64_t, std::vector<int32_t>> upper_snaps;
+        std::vector<uint64_t> l0_seen_bits;
+        std::vector<std::pair<int32_t, L0Snap>> l0_snaps;
+        std::unique_ptr<std::unordered_map<uint64_t, std::vector<int32_t>>> upper_snaps;
 
         explicit HnswTxnLog(int32_t base) noexcept : base_id(base) {}
 
         void snapshot_layer0(int32_t nb, uint8_t d, uint8_t p, const int32_t* adj_row, int32_t m0) {
             if (nb < 0 || nb >= base_id) return;
             std::lock_guard<std::mutex> lk(mtx);
-            if (l0_snaps.find(nb) != l0_snaps.end()) return;
+            if (l0_seen_bits.empty()) {
+                l0_seen_bits.assign((static_cast<size_t>(base_id) + 63u) >> 6, 0ULL);
+            }
+            const size_t w = static_cast<size_t>(nb) >> 6;
+            const uint64_t mask = 1ULL << (static_cast<uint32_t>(nb) & 63u);
+            if ((l0_seen_bits[w] & mask) != 0ULL) return;
             L0Snap snap;
             snap.deg = d;
             snap.pin = p;
             const int32_t copy_n = std::min<int32_t>(m0, 128);
             std::memcpy(snap.adj.data(), adj_row, static_cast<size_t>(copy_n) * sizeof(int32_t));
-            l0_snaps.emplace(nb, snap);
+            l0_snaps.emplace_back(nb, snap);
+            l0_seen_bits[w] |= mask;
         }
 
         void snapshot_upper(int32_t nb, int32_t lvl, const std::vector<int32_t>& cur_vec) {
@@ -783,9 +796,12 @@ private:
             const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(nb)) << 32)
                                | static_cast<uint64_t>(static_cast<uint32_t>(lvl));
             std::lock_guard<std::mutex> lk(mtx);
-            if (upper_snaps.find(key) != upper_snaps.end()) return;
+            if (!upper_snaps) {
+                upper_snaps = std::make_unique<std::unordered_map<uint64_t, std::vector<int32_t>>>();
+            }
+            if (upper_snaps->find(key) != upper_snaps->end()) return;
             std::vector<int32_t> copy = cur_vec;
-            upper_snaps.emplace(key, std::move(copy));
+            upper_snaps->emplace(key, std::move(copy));
         }
 
         void rollback_unlocked(HnswIndex& idx, int32_t new_total) noexcept {
@@ -805,13 +821,15 @@ private:
                     );
                 }
             }
-            for (auto& kv : upper_snaps) {
-                const int32_t nb  = static_cast<int32_t>(kv.first >> 32);
-                const int32_t lvl = static_cast<int32_t>(kv.first & 0xFFFFFFFFULL);
-                if (nb >= 0 && nb < base_id && lvl >= 1 &&
-                    static_cast<size_t>(nb) < idx.upper_adj.size() &&
-                    static_cast<size_t>(lvl - 1) < idx.upper_adj[static_cast<size_t>(nb)].size()) {
-                    idx.upper_adj[static_cast<size_t>(nb)][static_cast<size_t>(lvl - 1)] = std::move(kv.second);
+            if (upper_snaps) {
+                for (auto& kv : *upper_snaps) {
+                    const int32_t nb  = static_cast<int32_t>(kv.first >> 32);
+                    const int32_t lvl = static_cast<int32_t>(kv.first & 0xFFFFFFFFULL);
+                    if (nb >= 0 && nb < base_id && lvl >= 1 &&
+                        static_cast<size_t>(nb) < idx.upper_adj.size() &&
+                        static_cast<size_t>(lvl - 1) < idx.upper_adj[static_cast<size_t>(nb)].size()) {
+                        idx.upper_adj[static_cast<size_t>(nb)][static_cast<size_t>(lvl - 1)] = std::move(kv.second);
+                    }
                 }
             }
             // Defense-in-depth sweep: guarantee zero dangling edges `>= base_id` remain in `[0..base_id)`
@@ -1118,6 +1136,9 @@ private:
                 if (i + 2 < n_unvis) {
 #if defined(__GNUC__) || defined(__clang__)
                     __builtin_prefetch(p4_base + static_cast<size_t>(unvis[i + 2]) * half, 0, 1);
+#else
+                    (void)p4_base;
+                    (void)half;
 #endif
                 }
                 const int32_t nb = unvis[i];

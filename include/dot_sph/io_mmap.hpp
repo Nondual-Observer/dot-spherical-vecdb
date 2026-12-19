@@ -131,7 +131,7 @@ public:
         close();
         if (!path || path[0] == '\0') return Status::kErrInvalidArg;
 #if defined(_WIN32)
-        HANDLE hf = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hf = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) return Status::kErrIo;
         LARGE_INTEGER fsz;
         if (!::GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 72) {

@@ -376,6 +376,7 @@ def test_svdb3_mmap_crud_filters_and_threads():
             except PermissionError:
                 blocked = True
             _check(blocked, f"{cls.__name__} mmap=True failed to reject add()")
+            del mm
 
     # Exact MIPS 1e6 + Local-APL + FP16 rerank score scale ([P0-1] Python gate)
     X_mips = (X[:300] * np.float32(1e5)).astype(np.float32)
@@ -425,6 +426,8 @@ def test_redteam_python_regressions() -> None:
         ids_m, _ = h42_mm.search_batch(X128, top_k=1, ef_search=48)
         _check(int(np.sum(ids_r[:, 0] == np.arange(50))) == 50)
         _check(int(np.sum(ids_m[:, 0] == np.arange(50))) == 50)
+        del h42_mm
+        gc.collect()
 
     # 2. [Pub-P0-3]: Read-only & GC-pinned zero-copy mmap views (0 SIGBUS, 0 SIGSEGV) + safe mutable snapshots
     f64 = SphericalIndex(dim=64, build_1bit=True)
@@ -452,6 +455,8 @@ def test_redteam_python_regressions() -> None:
         detached = SphericalIndex.load(td, mmap=True).packed4
         gc.collect()
         _check(detached.shape == (32, 32) and 0 <= int(detached[0, 0]) <= 255)
+        del mm_f, detached
+        gc.collect()
 
     # 3. [Pub-P1-5] & [Pub-P2-6]: 64-bit custom IDs restored without manifest.json + run_prepared_query ids_view()
     ext64 = np.array([10**12 + i for i in range(40)], dtype=np.int64)
@@ -592,6 +597,7 @@ def test_neon_python_and_cli_regressions() -> None:
             _check(caught and mm._has_custom_ids is False)
             ids_after, _ = mm.search(X64[0], **skw)
             _check(ids_after.dtype == np.int32)
+            del mm
 
     # Float allow_mask must raise TypeError instead of silent truncation
     ix_flt = SphericalIndex(dim=64)

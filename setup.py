@@ -61,44 +61,52 @@ class _BuildNativeSharedLib(build_ext):
             if force_portable:
                 ext.sources = ["src/c_api.cpp"]
                 ext.extra_compile_args = [
-                    "/std:c++17", "/O2", "/EHsc",
+                    "/std:c++17", "/O2", "/EHsc", "/D_CRT_SECURE_NO_WARNINGS=1",
                     "/DDOT_SPH_BUILDING_DLL=1", "/DSPH_FORCE_PORTABLE=1",
                 ]
                 super().build_extension(ext)
                 return
 
-            # Compile baseline TUs without /arch:AVX2 and isolate simd_avx2.cpp with /arch:AVX2
-            with tempfile.TemporaryDirectory(prefix="dot_sph_win_") as tmpd:
-                base_args = [
-                    "/std:c++17", "/O2", "/EHsc",
-                    "/DDOT_SPH_BUILDING_DLL=1", "/DDOT_SPH_RUNTIME_DISPATCH=1",
-                ]
-                objs = self.compiler.compile(
-                    [str(root / "src" / "c_api.cpp"), str(root / "src" / "simd_dispatch.cpp"), str(root / "src" / "simd_neon.cpp")],
-                    output_dir=tmpd,
-                    include_dirs=[inc],
-                    extra_postargs=base_args,
-                )
-                avx2_args = [*base_args, "/arch:AVX2"] if mach in ("x86_64", "amd64") else base_args
-                try:
-                    objs += self.compiler.compile(
-                        [str(root / "src" / "simd_avx2.cpp")],
-                        output_dir=tmpd,
-                        include_dirs=[inc],
-                        extra_postargs=avx2_args,
-                    )
-                except Exception:
-                    objs += self.compiler.compile(
-                        [str(root / "src" / "simd_avx2.cpp")],
+            # Compile baseline TUs without /arch:AVX2 and isolate simd_avx2.cpp with /arch:AVX2.
+            # Use relative paths from `root` to avoid distutils MSVCCompiler drive-letter path quirks.
+            if hasattr(self.compiler, "initialized") and not self.compiler.initialized:
+                self.compiler.initialize()
+            old_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                with tempfile.TemporaryDirectory(prefix="dot_sph_win_") as tmpd:
+                    base_args = [
+                        "/std:c++17", "/O2", "/EHsc", "/D_CRT_SECURE_NO_WARNINGS=1",
+                        "/DDOT_SPH_BUILDING_DLL=1", "/DDOT_SPH_RUNTIME_DISPATCH=1",
+                    ]
+                    objs = self.compiler.compile(
+                        ["src/c_api.cpp", "src/simd_dispatch.cpp", "src/simd_neon.cpp"],
                         output_dir=tmpd,
                         include_dirs=[inc],
                         extra_postargs=base_args,
                     )
-                self.compiler.link_shared_object(
-                    objs,
-                    str(out_path),
-                    target_lang="c++",
-                )
+                    avx2_args = [*base_args, "/arch:AVX2"] if mach in ("x86_64", "amd64") else base_args
+                    try:
+                        objs += self.compiler.compile(
+                            ["src/simd_avx2.cpp"],
+                            output_dir=tmpd,
+                            include_dirs=[inc],
+                            extra_postargs=avx2_args,
+                        )
+                    except Exception:
+                        objs += self.compiler.compile(
+                            ["src/simd_avx2.cpp"],
+                            output_dir=tmpd,
+                            include_dirs=[inc],
+                            extra_postargs=base_args,
+                        )
+                    self.compiler.link_shared_object(
+                        objs,
+                        str(out_path),
+                        target_lang="c++",
+                    )
+            finally:
+                os.chdir(old_cwd)
             return
 
         cxx_cmd = shlex.split(os.environ.get("CXX", "c++"))

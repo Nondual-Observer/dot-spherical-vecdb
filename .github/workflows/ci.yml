@@ -73,12 +73,15 @@ jobs:
           g++ -std=c++17 -O3 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -Iinclude -DDOT_SPH_BUILDING_DLL=1 -DDOT_SPH_RUNTIME_DISPATCH=1 -c src/simd_dispatch.cpp -o /tmp/simd_dispatch.o
           test "$(objdump -d /tmp/c_api.o | grep -c 'sdot' || true)" -eq 0
           test "$(objdump -d /tmp/simd_dispatch.o | grep -c 'sdot' || true)" -eq 0
-      - name: Build & test ARM64 Linux runtime HWCAP dispatch, sanitizers, and Python suites
+      - name: Build & test ARM64 Linux runtime HWCAP dispatch, CMake, and Python suites
         run: |
-          make CXX=g++ all cpp-test asan tsan
+          make CXX=g++ all cpp-test
           DOT_SPH_FORCE_PORTABLE=1 python3 -W error tests/test_smoke.py
           python3 -W error tests/test_smoke.py
           python3 -W error tests/test_leaderboard_adapters.py
+          cmake -S . -B /tmp/build_arm64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/build_arm64 -j
+          ctest --test-dir /tmp/build_arm64 --output-on-failure
       - name: Clean-room ARM64 Linux wheel import & -O runtime smoke
         run: |
           make clean

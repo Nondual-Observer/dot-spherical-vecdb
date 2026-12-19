@@ -450,6 +450,7 @@ static void test_flat_engine_complete() {
     for (int32_t k = 0; k < top_k; ++k) {
         CHECK_TRUE(mm_ids[k] == after_ids[k] && std::fabs(mm_sc[k] - after_sc[k]) < 1e-4f, "Flat mmap result mismatch");
     }
+    (void)mm.init(32);
     std::remove(p.c_str());
     std::printf("  [PASS] FlatIndex (SVDB3FLT): non-mult32 + extreme MIPS + 2v_4q parity + tombstones + zero-copy mmap\n");
 }
@@ -538,6 +539,7 @@ static void test_ivf_engine_complete() {
     CHECK_TRUE(ivf_mut.load(p.c_str()) == Status::kOk, "IvfIndex::load");
     CHECK_TRUE(ivf_mut.add_raw(X.data(), nullptr, 100, 2) == Status::kOk && ivf_mut.ntotal == N + 100,
                "IvfIndex dynamic append after CSR load");
+    (void)ivf_mm.init(32, 4);
     std::remove(p.c_str());
     std::printf("  [PASS] IvfIndex (SVDB3IVF): Auto-Train + Local-APL + List-Major 2v_4q exact parity + <1%% filter + MIPS FP16 + mmap\n");
 }
@@ -592,6 +594,7 @@ static void test_hnsw_engine_and_prop2b_reachability() {
     CHECK_TRUE(hnsw.search_raw(X.data(), 1, top_k, 64, 30, nullptr, 0, 1, ref_ids, ref_sc) == Status::kOk, "hnsw ref");
     CHECK_TRUE(hnsw_mm.search_raw(X.data(), 1, top_k, 64, 30, nullptr, 0, 1, mm_ids, mm_sc) == Status::kOk, "hnsw mm");
     for (int32_t k = 0; k < top_k; ++k) CHECK_TRUE(ref_ids[k] == mm_ids[k], "HNSW mmap parity mismatch");
+    (void)hnsw_mm.init(32, 4, 16);
     std::remove(p.c_str());
     std::printf("  [PASS] HnswIndex (SVDB3HNS): 1500/1500 (100%%) Layer-0 directed reachability (M=4) + bridge/narrow filters + mmap\n");
 }
@@ -675,8 +678,11 @@ static Status clone_svdb3_omitting_or_patching(
     Status st = rd.open(src_path, expected_magic, true);
     if (st != Status::kOk) return st;
 
+    Svdb3Header hdr = rd.header;
     Svdb3Writer wr;
     std::vector<int32_t> patched_buf;
+    std::vector<std::vector<uint8_t>> owned_raw;
+    owned_raw.reserve(rd.sections.size());
     const uint8_t* base = rd.mmap_region->data();
     for (const auto& s : rd.sections) {
         if (s.tag == omit_tag) continue;
@@ -686,10 +692,13 @@ static Status clone_svdb3_omitting_or_patching(
             if (patch_i32_idx < patched_buf.size()) patched_buf[patch_i32_idx] = patch_i32_val;
             wr.add_vec(s.tag, patched_buf);
         } else {
-            wr.add_section(s.tag, base + s.offset, s.elem_bytes, s.elem_count);
+            owned_raw.emplace_back(base + s.offset, base + s.offset + static_cast<size_t>(s.byte_len));
+            wr.add_section(s.tag, owned_raw.back().data(), s.elem_bytes, s.elem_count);
         }
     }
-    return wr.write_atomic(dst_path, rd.header);
+    // Unmap `src_path` BEFORE writing to `dst_path` (required on Windows when `src_path == dst_path`).
+    rd.mmap_region->close();
+    return wr.write_atomic(dst_path, hdr);
 }
 
 static void test_redteam_audit_regressions() {
@@ -918,6 +927,7 @@ static void test_redteam_audit_regressions() {
             if (id_m == i) ++hits_mm;
         }
         CHECK_TRUE(hits_ram == ns && hits_mm == ns, "[Pub-P0-2] seed=42 50/50 R@1 after load & mmap");
+        (void)hs_mm.init(32, 4, 16);
         std::remove(p_seed);
 
         // [Pub-P1-3]: add_raw with custom ext_ids followed by legacy add_batch_encoded
@@ -1102,6 +1112,7 @@ static void test_deep_boundary_and_edge_effects() {
                    "trained-empty ivf load->add");
         CHECK_TRUE(eh1.load(p_eh) == Status::kOk && eh1.add_raw(X8.data(), nullptr, 8, 1) == Status::kOk && eh1.count_reachable_layer0() == 8,
                    "empty hnsw load->add");
+        (void)efm.init(32); (void)eim.init(32, 4); (void)ehm.init(32, 4, 16);
         std::remove(p_ef); std::remove(p_ei); std::remove(p_et); std::remove(p_eh);
 
         // Crafted duplicate section tag, NaN mu_pole, duplicate csr_ids, and HNSW adj0 self-loop
@@ -1134,13 +1145,22 @@ static void test_deep_boundary_and_edge_effects() {
             const char kMagFlt[8] = {'S','V','D','B','3','F','L','T'};
             Svdb3Reader rd;
             CHECK_TRUE(rd.open(p_nanm, kMagFlt, true) == Status::kOk, "open ef1");
+            Svdb3Header hdr = rd.header;
             Svdb3Writer wr;
             std::vector<float> bad_mu(32, nan_v);
+            std::vector<std::vector<uint8_t>> owned_raw;
+            owned_raw.reserve(rd.sections.size());
             for (const auto& s : rd.sections) {
-                if (s.tag == kSecMuPole) wr.add_vec(kSecMuPole, bad_mu);
-                else wr.add_section(s.tag, rd.mmap_region->data() + s.offset, s.elem_bytes, s.elem_count);
+                if (s.tag == kSecMuPole) {
+                    wr.add_vec(kSecMuPole, bad_mu);
+                } else {
+                    owned_raw.emplace_back(rd.mmap_region->data() + s.offset,
+                                           rd.mmap_region->data() + s.offset + static_cast<size_t>(s.byte_len));
+                    wr.add_section(s.tag, owned_raw.back().data(), s.elem_bytes, s.elem_count);
+                }
             }
-            CHECK_TRUE(wr.write_atomic(p_nanm, rd.header) == Status::kOk, "write nan mu");
+            rd.mmap_region->close();
+            CHECK_TRUE(wr.write_atomic(p_nanm, hdr) == Status::kOk, "write nan mu");
             FlatIndex fn;
             CHECK_TRUE(fn.load(p_nanm) == Status::kErrCorrupt && fn.view_mmap(p_nanm) == Status::kErrCorrupt,
                        "[Edge-3] NaN kSecMuPole with valid CRC rejected");
@@ -1155,6 +1175,7 @@ static void test_deep_boundary_and_edge_effects() {
             CHECK_TRUE(rd.open(p_dupi, kMagIvf, true) == Status::kOk, "rd dupi");
             const Svdb3Section* sid = rd.find_section(kSecListIds);
             int32_t first_id = *reinterpret_cast<const int32_t*>(rd.mmap_region->data() + sid->offset);
+            rd.mmap_region->close();
             CHECK_TRUE(clone_svdb3_omitting_or_patching(p_dupi, kMagIvf, p_dupi, 0, kSecListIds, 1, first_id) == Status::kOk,
                        "force csr_ids[1]==csr_ids[0]");
             IvfIndex idup;
@@ -1410,6 +1431,7 @@ static void test_neon_deep_audit_regressions() {
             CHECK_TRUE(hp.load(p_badp0) == Status::kErrCorrupt && hp.view_mmap(p_badp0) == Status::kErrCorrupt,
                        "[Neon-5] malformed kSecPinned0 rejected identically in load() and view_mmap()");
         }
+        rd.mmap_region->close();
         std::remove(p_orig);
         std::remove(p_uloop);
         std::remove(p_badp0);
@@ -2232,6 +2254,8 @@ static void test_rc3_hardening_regressions() {
         CHECK_TRUE(rd2.load_vec(kSecPinned0, pin_p2, true, static_cast<size_t>(N)) == Status::kOk &&
                    std::memcmp(pin_p2.data(), hns.pinned0.data(), static_cast<size_t>(N)) == 0,
                    "[RC2-P2-5] kSecPinned0 bytes bit-identical across mmap round-trip");
+        (void)h_mm.init(32, 4, 16);
+        rd2.mmap_region->close();
         std::remove(p_h1.c_str());
         std::remove(p_h2.c_str());
 
@@ -2311,6 +2335,7 @@ static void test_rc3_hardening_regressions() {
 #endif
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== DOT Spherical VecDB C++17 Core & Sanitizer Gate (%s) ===\n", active_backend_name());
     test_paley_256_and_non_mult32();
     test_simd_bit_exact_parity();

@@ -100,8 +100,11 @@ public:
         }
         return *p;
 #else
-        static ThreadPool pool;
-        return pool;
+        // Intentional process-lifetime heap singleton on Windows: avoids joining `std::thread`
+        // workers under the Windows Loader Lock during `DllMain(DLL_PROCESS_DETACH)` when
+        // `libsph_vecdb_neon.dll` is unloaded by Python / `ExitProcess`.
+        static ThreadPool* pool = new ThreadPool();
+        return *pool;
 #endif
     }
 
