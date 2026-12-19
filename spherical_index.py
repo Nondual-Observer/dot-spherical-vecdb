@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-spherical_index.py (v2.3.1: Clean Python SDK over Modular C++17 `SVDB3` C99 ABI)
+spherical_index.py (v2.4.0: Clean Python SDK over Modular C++17 `SVDB3` C99 ABI)
 ================================================================================
 Dataset-Free Non-Power-of-Two Paley Type-II 4-Bit Spherical Vector Database Engine:
   - SphericalIndex      : 4-bit Zero-Unpack Flat + 1b->4b Cascade + 2v x 4q Batch
   - SphericalIVFIndex   : Local-APL Spherical IVF + Auto-Train + List-Major 2v x 4q
   - SphericalHNSWIndex  : 0-FP32 4-bit HNSW + Prop. 2(b)(ii) Strong Connectivity
 
-New in v2.3.0 (`SVDB3`):
-  - 100% of Paley-II rotation, APL projection, SIMD search, and reranking runs in C++17.
-  - Native support for arbitrary dimensions (`auto_align_32`, e.g. 100d, 200d, 300d, 768d, 1536d).
-  - Native 64-bit external IDs (`ids=...`), tombstone deletions (`remove_ids()`),
-    bitset pre-filtering (`allow_mask=...` with automatic `<2%` selectivity fallback),
-    thread-safe concurrent read/write (`std::shared_mutex`), and zero-copy `mmap=True` loading!
+New in v2.4.0 (`SVDB3`):
+  - Runtime CPUID/HWCAP SIMD dispatch (baseline-ISA main TUs + isolated NEON/AVX2 TUs;
+    `DOT_SPH_FORCE_PORTABLE=1` runtime override).
+  - Atomic `ReadLock` snapshot copy for mutable `packed4`/`alpha4` views (zero UAF/TOCTOU).
+  - Transactional OOM rollback in Flat, IVF, and HNSW insertion paths.
+  - Exact Python/C++ SplitMix64 sign parity, strict `int64` ID & `uint64` bitset validation,
+    and atomic sidecar manifest/metadata persistence.
 
 License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
 No patent license is granted for commercial use.
@@ -23,9 +24,13 @@ Patent Pending: Russian Patent Application No. 2026138011 (priority 06.12.2026).
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
+import secrets
 import sys as _sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Tuple
 
@@ -39,7 +44,7 @@ from paley_core import (
     get_sign_flip,
 )
 
-__version__ = "2.3.1"
+__version__ = "2.4.0"
 
 LIB_EXT = "dylib" if _sys.platform == "darwin" else ("dll" if _sys.platform == "win32" else "so")
 LIB_PATH = Path(__file__).parent / f"libsph_vecdb_neon.{LIB_EXT}"
@@ -47,11 +52,14 @@ MAX_SUPPORTED_DIM = 65536
 
 # C99 ABI constants (`include/dot_sph/c_api.h`)
 DOT_SPH_OK = 0
+DOT_SPH_ERR_INVALID_ARG = -1
 DOT_SPH_ERR_CHECKSUM = -2
 DOT_SPH_ERR_CORRUPT = -3
 DOT_SPH_ERR_OUT_OF_MEM = -4
 DOT_SPH_ERR_IO = -5
+DOT_SPH_ERR_NOT_TRAINED = -6
 DOT_SPH_ERR_READ_ONLY = -7
+DOT_SPH_ERR_INTERNAL = -8
 
 DOT_SPH_METRIC_COSINE = 0
 DOT_SPH_METRIC_MIPS = 1
@@ -181,6 +189,17 @@ def _load_neon_lib() -> ctypes.CDLL:
         ctypes.POINTER(u16p),
     ]
     lib.dot_sph_flat_raw_buffers.restype = c_i32
+    lib.dot_sph_flat_copy_raw_buffers.argtypes = [
+        vp,
+        u8p,
+        u16p,
+        u16p,
+        u8p,
+        u16p,
+        c_i32,
+        i32p,
+    ]
+    lib.dot_sph_flat_copy_raw_buffers.restype = c_i32
 
     # IvfIndex
     lib.dot_sph_ivf_create.argtypes = [c_i32, c_i32, c_u32, c_u32, c_u32, c_u32, vpp]
@@ -333,13 +352,133 @@ def _validate_single_query(query: np.ndarray, dim: int) -> np.ndarray:
     return q
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    parent = str(path.parent) if str(path.parent) else "."
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(parent, dflags)
+    except OSError as exc:
+        if exc.errno in (
+            errno.EACCES,
+            errno.ENOENT,
+            errno.ENOTDIR,
+            getattr(errno, "ENOSYS", -1),
+            getattr(errno, "EOPNOTSUPP", -1),
+        ):
+            return
+        raise
+    try:
+        os.fsync(dfd)
+    except OSError as exc:
+        if exc.errno not in (
+            errno.EINVAL,
+            errno.EROFS,
+            errno.EBADF,
+            getattr(errno, "EOPNOTSUPP", -1),
+        ):
+            raise
+    finally:
+        os.close(dfd)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    oflags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    tmp: Optional[Path] = None
+    fd = -1
+    for _ in range(32):
+        cand = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(str(cand), oflags, 0o600)
+            tmp = cand
+            break
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, getattr(errno, "ELOOP", -1)):
+                continue
+            raise
+    if tmp is None or fd < 0:
+        raise OSError(f"Failed to create exclusive temporary file in {path.parent}")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        _fsync_parent_dir(path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _coerce_strict_int64_1d(
+    ids: Iterable[int] | np.ndarray,
+    expected_len: Optional[int] = None,
+    name: str = "ids",
+) -> np.ndarray:
+    """Strictly validate 1D integer IDs BEFORE casting to int64 (rejects bool, float, complex, and int64 overflow)."""
+    if isinstance(ids, np.ndarray):
+        raw = ids
+        if raw.ndim != 1:
+            if expected_len is None and raw.size == 0:
+                return np.empty(0, dtype=np.int64)
+            raise ValueError(f"{name} must be a 1D integer array, got shape {raw.shape}")
+        if raw.dtype == np.bool_:
+            raise TypeError(f"{name} must be integer dtype, not bool")
+        if np.issubdtype(raw.dtype, np.floating) or np.issubdtype(raw.dtype, np.complexfloating):
+            raise TypeError(f"{name} must be integer dtype, not {raw.dtype}")
+        if raw.dtype == np.uint64:
+            if raw.size > 0 and int(raw.max()) > _INT64_MAX:
+                raise OverflowError(f"{name} contains uint64 value > int64 max ({_INT64_MAX})")
+            arr = np.ascontiguousarray(raw.astype(np.int64))
+        elif np.issubdtype(raw.dtype, np.integer):
+            arr = np.ascontiguousarray(raw.astype(np.int64))
+        else:
+            return _coerce_strict_int64_1d(raw.tolist(), expected_len=expected_len, name=name)
+    else:
+        items = list(ids)
+        out = np.empty(len(items), dtype=np.int64)
+        for i, v in enumerate(items):
+            if isinstance(v, (bool, np.bool_)):
+                raise TypeError(f"{name}[{i}] must be int, not bool")
+            if isinstance(v, (float, np.floating, complex, np.complexfloating)):
+                raise TypeError(f"{name}[{i}] must be int, not {type(v).__name__}")
+            if not isinstance(v, (int, np.integer)):
+                raise TypeError(f"{name}[{i}] must be int, got {type(v).__name__}")
+            iv = int(v)
+            if iv < _INT64_MIN or iv > _INT64_MAX:
+                raise OverflowError(f"{name}[{i}]={iv} is out of signed int64 range [{_INT64_MIN}, {_INT64_MAX}]")
+            out[i] = iv
+        arr = out
+
+    if expected_len is not None and arr.shape[0] != expected_len:
+        raise ValueError(f"{name} length {arr.shape} must match vector count ({expected_len},)")
+    return arr
+
+
 def _validate_ext_ids(ids: Optional[Iterable[int] | np.ndarray], n_vecs: int) -> Optional[np.ndarray]:
     if ids is None:
         return None
-    arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64))
-    if arr.ndim != 1 or arr.shape[0] != n_vecs:
-        raise ValueError(f"ids length {arr.shape} must match vector count ({n_vecs},)")
-    return arr
+    return _coerce_strict_int64_1d(ids, expected_len=n_vecs, name="ids")
 
 
 class _OwnedReadOnlyArray(np.ndarray):
@@ -370,16 +509,20 @@ def _pack_allow_bitset(allow_mask: Optional[np.ndarray | Iterable[int]], ntotal:
     """
     Convert an allow filter into a C++ little-endian `uint64` bitset:
       - `bool` 1D array of shape `(ntotal,)`: True entries mark allowed 0-based internal positions.
-      - `uint64` 1D array: treated directly as pre-packed 64-bit bitset words (zero-copy pass-through).
+      - `uint64` 1D array of exact shape `(ceil(ntotal/64),)`: pre-packed 64-bit bitset words.
       - `int32` / `int64` / sequence of integers: list of allowed 0-based internal indices
         (pass `int64`, NOT `uint64`, when providing a list of indices).
     """
     if allow_mask is None or ntotal <= 0:
         return None
     arr = np.asarray(allow_mask)
-    if arr.dtype == np.uint64 and arr.ndim == 1:
-        return np.ascontiguousarray(arr, dtype=np.uint64)
     n_words = (ntotal + 63) // 64
+    if arr.dtype == np.uint64:
+        if arr.ndim != 1 or arr.shape[0] != n_words:
+            raise ValueError(
+                f"Packed uint64 allow_mask must have exact shape ({n_words},) for ntotal={ntotal}, got {arr.shape}"
+            )
+        return np.ascontiguousarray(arr, dtype=np.uint64)
     if arr.dtype == np.bool_:
         if arr.ndim != 1 or arr.shape[0] != ntotal:
             raise ValueError(f"Boolean allow_mask must have shape ({ntotal},), got {arr.shape}")
@@ -390,10 +533,10 @@ def _pack_allow_bitset(allow_mask: Optional[np.ndarray | Iterable[int]], ntotal:
         else:
             padded = arr.view(np.uint8)
         packed_u8 = np.packbits(padded, bitorder="little")
-        return np.ascontiguousarray(packed_u8.view(np.uint64))
+        return np.ascontiguousarray(packed_u8.view("<u8").astype(np.uint64, copy=False))
     # Treat as list/array of allowed internal 0-based indices
-    if arr.size > 0 and np.issubdtype(arr.dtype, np.floating):
-        raise TypeError(f"allow_mask indices must be integer or bool, got floating dtype {arr.dtype}")
+    if arr.size > 0 and (np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.complexfloating)):
+        raise TypeError(f"allow_mask indices must be integer or bool, got {arr.dtype}")
     idx = np.asarray(arr, dtype=np.int64).ravel()
     words = np.zeros(n_words, dtype=np.uint64)
     valid = idx[(idx >= 0) & (idx < ntotal)].astype(np.uint64)
@@ -447,7 +590,7 @@ def paley2_transform_fast_cpp(
             off += blen
         len1 = blocks[0][0] * blocks[0][1]
         len2 = blocks[1][0] * blocks[1][1]
-        _apply_seam_butterfly_inplace(Y, len1, len2, seed if use_sign_flip else 0, inverse=False)
+        _apply_seam_butterfly_inplace(Y, len1, len2, seed if use_sign_flip else None, inverse=False)
     return Y.reshape(orig_shape)
 
 
@@ -581,7 +724,13 @@ class SphericalIndex:
 
     @property
     def ram_bytes(self) -> int:
+        """Logical size in bytes of active index payload buffers (excludes vector capacity slack & OS RSS overhead)."""
         return int(_LIB.dot_sph_flat_ram_bytes(self._handle)) if self._handle else 0
+
+    @property
+    def payload_bytes(self) -> int:
+        """Alias for `ram_bytes` (logical payload size of active index buffers)."""
+        return self.ram_bytes
 
     @property
     def ram_bytes_4bit(self) -> int:
@@ -598,25 +747,79 @@ class SphericalIndex:
         return n * (self.eff_dim // 8 + 2)
 
     def _raw_views(self):
+        if not self._handle:
+            return None, None, None, None, None
         u8p = ctypes.POINTER(ctypes.c_uint8)
         u16p = ctypes.POINTER(ctypes.c_uint16)
-        p4, a4, b4, p1, a1 = u8p(), u16p(), u16p(), u8p(), u16p()
-        n = self.ntotal
-        if not self._handle or n <= 0:
-            return None, None, None, None, None
-        _check_status(
-            _LIB.dot_sph_flat_raw_buffers(
-                self._handle, ctypes.byref(p4), ctypes.byref(a4), ctypes.byref(b4), ctypes.byref(p1), ctypes.byref(a1)
-            ),
-            "dot_sph_flat_raw_buffers",
-        )
-        zc = self.is_readonly  # zero-copy on immutable mmap views; read-only snapshot on mutable RAM vectors
-        v_p4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(p4, shape=(n, self.eff_dim // 2)) if bool(p4) else None, self, zc)
-        v_a4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(a4, shape=(n,)).view(np.float16) if bool(a4) else None, self, zc)
-        v_b4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(b4, shape=(n,)).view(np.float16) if bool(b4) else None, self, zc)
-        v_p1 = _wrap_raw_buffer_view(np.ctypeslib.as_array(p1, shape=(n, self.eff_dim // 8)) if bool(p1) else None, self, zc)
-        v_a1 = _wrap_raw_buffer_view(np.ctypeslib.as_array(a1, shape=(n,)).view(np.float16) if bool(a1) else None, self, zc)
-        return v_p4, v_a4, v_b4, v_p1, v_a1
+
+        if self.is_readonly:
+            # Immutable mmap view: addresses & ntotal cannot change; zero-copy read-only views pinned to self.
+            n = self.ntotal
+            if n <= 0:
+                return None, None, None, None, None
+            p4, a4, b4, p1, a1 = u8p(), u16p(), u16p(), u8p(), u16p()
+            _check_status(
+                _LIB.dot_sph_flat_raw_buffers(
+                    self._handle, ctypes.byref(p4), ctypes.byref(a4), ctypes.byref(b4), ctypes.byref(p1), ctypes.byref(a1)
+                ),
+                "dot_sph_flat_raw_buffers",
+            )
+            v_p4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(p4, shape=(n, self.eff_dim // 2)) if bool(p4) else None, self, True)
+            v_a4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(a4, shape=(n,)).view(np.float16) if bool(a4) else None, self, True)
+            v_b4 = _wrap_raw_buffer_view(np.ctypeslib.as_array(b4, shape=(n,)).view(np.float16) if bool(b4) else None, self, True)
+            v_p1 = _wrap_raw_buffer_view(np.ctypeslib.as_array(p1, shape=(n, self.eff_dim // 8)) if bool(p1) else None, self, True)
+            v_a1 = _wrap_raw_buffer_view(np.ctypeslib.as_array(a1, shape=(n,)).view(np.float16) if bool(a1) else None, self, True)
+            return v_p4, v_a4, v_b4, v_p1, v_a1
+
+        # Mutable RAM index: copy atomically inside C++ ReadLock so concurrent add() can never cause UAF.
+        half = self.eff_dim // 2
+        nb1 = self.eff_dim // 8
+        actual_n = ctypes.c_int32(0)
+        cap = self.ntotal
+        for _ in range(32):
+            if cap <= 0:
+                rc = _LIB.dot_sph_flat_copy_raw_buffers(
+                    self._handle, u8p(), u16p(), u16p(), u8p(), u16p(), 0, ctypes.byref(actual_n)
+                )
+                if rc == DOT_SPH_OK and actual_n.value == 0:
+                    return None, None, None, None, None
+                cap = int(actual_n.value) + max(int(actual_n.value) // 4, 64)
+                continue
+
+            arr_p4 = np.empty((cap, half), dtype=np.uint8)
+            arr_a4 = np.empty(cap, dtype=np.uint16)
+            arr_b4 = np.empty(cap, dtype=np.uint16) if self.use_apl else None
+            arr_p1 = np.empty((cap, nb1), dtype=np.uint8) if self.build_1bit else None
+            arr_a1 = np.empty(cap, dtype=np.uint16) if self.build_1bit else None
+
+            rc = _LIB.dot_sph_flat_copy_raw_buffers(
+                self._handle,
+                arr_p4.ctypes.data_as(u8p),
+                arr_a4.ctypes.data_as(u16p),
+                arr_b4.ctypes.data_as(u16p) if arr_b4 is not None else u16p(),
+                arr_p1.ctypes.data_as(u8p) if arr_p1 is not None else u8p(),
+                arr_a1.ctypes.data_as(u16p) if arr_a1 is not None else u16p(),
+                cap,
+                ctypes.byref(actual_n),
+            )
+            n = int(actual_n.value)
+            if rc == DOT_SPH_OK:
+                if n <= 0:
+                    return None, None, None, None, None
+                v_p4 = arr_p4[:n].copy() if n < cap else arr_p4
+                v_a4 = (arr_a4[:n].copy() if n < cap else arr_a4).view(np.float16)
+                v_b4 = (arr_b4[:n].copy() if n < cap else arr_b4).view(np.float16) if arr_b4 is not None else None
+                v_p1 = (arr_p1[:n].copy() if n < cap else arr_p1) if arr_p1 is not None else None
+                v_a1 = (arr_a1[:n].copy() if n < cap else arr_a1).view(np.float16) if arr_a1 is not None else None
+                for v in (v_p4, v_a4, v_b4, v_p1, v_a1):
+                    if v is not None:
+                        v.setflags(write=False)
+                return v_p4, v_a4, v_b4, v_p1, v_a1
+            if n > cap:
+                cap = n + max(n // 4, 64)
+                continue
+            _check_status(rc, "dot_sph_flat_copy_raw_buffers")
+        raise RuntimeError("dot_sph_flat_copy_raw_buffers failed to stabilize under concurrent writes")
 
     @property
     def packed4(self) -> Optional[np.ndarray]:
@@ -657,6 +860,7 @@ class SphericalIndex:
 
         f32p = ctypes.POINTER(ctypes.c_float)
         i64p = ctypes.POINTER(ctypes.c_int64)
+        committed = 0
         for i0 in range(0, X.shape[0], chunk_size):
             Xc = np.ascontiguousarray(X[i0 : i0 + chunk_size], dtype=np.float32)
             ic = np.ascontiguousarray(id_arr[i0 : i0 + chunk_size]) if id_arr is not None else None
@@ -667,14 +871,19 @@ class SphericalIndex:
                 Xc.shape[0],
                 int(n_threads),
             )
-            _check_status(rc, "dot_sph_flat_add")
+            try:
+                _check_status(rc, "dot_sph_flat_add")
+            except Exception as exc:
+                exc.inserted_count = committed  # type: ignore[attr-defined]
+                raise
             if id_arr is not None:
                 self._has_custom_ids = True
-        if metadata is not None:
-            self._meta.extend(metadata)
+            if metadata is not None:
+                self._meta.extend(metadata[i0 : i0 + Xc.shape[0]])
+            committed += Xc.shape[0]
 
     def remove_ids(self, ids: Iterable[int] | np.ndarray) -> int:
-        arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64).ravel())
+        arr = _coerce_strict_int64_1d(ids, expected_len=None, name="ids")
         if arr.size == 0:
             return 0
         removed = ctypes.c_int32(0)
@@ -837,8 +1046,11 @@ class SphericalIndex:
         p.mkdir(parents=True, exist_ok=True)
         rc = _LIB.dot_sph_flat_save(self._handle, str(p / "flat_index.svdbflt").encode("utf-8"))
         _check_status(rc, "dot_sph_flat_save")
+        gen_id = uuid.uuid4().hex
         meta = {
             "format": "DOT_SPHERICAL_FLAT_SVDB3",
+            "schema_version": 3,
+            "generation_id": gen_id,
             "version": __version__,
             "dim": self.dim,
             "eff_dim": self.eff_dim,
@@ -852,9 +1064,11 @@ class SphericalIndex:
             "build_fp16_rerank": self.build_fp16_rerank,
             "has_custom_ids": self._has_custom_ids,
         }
-        (p / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         if self._meta:
-            (p / "metadata.json").write_text(json.dumps(self._meta, ensure_ascii=False), encoding="utf-8")
+            _write_text_atomic(p / "metadata.json", json.dumps(self._meta, ensure_ascii=False))
+        elif (p / "metadata.json").exists():
+            (p / "metadata.json").unlink(missing_ok=True)
+        _write_text_atomic(p / "manifest.json", json.dumps(meta, indent=2))
 
     @classmethod
     def load(cls, path: str | Path, mmap: bool = False, verify_crc: bool = True) -> "SphericalIndex":
@@ -885,7 +1099,10 @@ class SphericalIndex:
         obj.seed = int(_LIB.dot_sph_flat_seed(h))
         obj.exact_int8_lsq = True
         obj._has_custom_ids = bool(meta.get("has_custom_ids", False)) or bool(_LIB.dot_sph_flat_has_ext_ids(h))
-        obj._meta = json.loads((p / "metadata.json").read_text(encoding="utf-8")) if (p / "metadata.json").exists() else []
+        loaded_meta = json.loads((p / "metadata.json").read_text(encoding="utf-8")) if (p / "metadata.json").exists() else []
+        if loaded_meta and len(loaded_meta) != obj.ntotal:
+            raise ValueError(f"metadata.json length ({len(loaded_meta)}) != index ntotal ({obj.ntotal})")
+        obj._meta = loaded_meta
         return obj
 
 
@@ -980,7 +1197,13 @@ class SphericalIVFIndex:
 
     @property
     def ram_bytes(self) -> int:
+        """Logical size in bytes of active index payload buffers (excludes vector capacity slack & OS RSS overhead)."""
         return int(_LIB.dot_sph_ivf_ram_bytes(self._handle)) if self._handle else 0
+
+    @property
+    def payload_bytes(self) -> int:
+        """Alias for `ram_bytes` (logical payload size of active index buffers)."""
+        return self.ram_bytes
 
     def train(self, vectors: np.ndarray, max_train: int = 65536, n_iters: int = 12, n_threads: int = 8) -> None:
         if max_train <= 0 or n_iters <= 0:
@@ -1021,6 +1244,7 @@ class SphericalIVFIndex:
 
         f32p = ctypes.POINTER(ctypes.c_float)
         i64p = ctypes.POINTER(ctypes.c_int64)
+        committed = 0
         for i0 in range(0, X.shape[0], chunk_size):
             Xc = np.ascontiguousarray(X[i0 : i0 + chunk_size], dtype=np.float32)
             ic = np.ascontiguousarray(id_arr[i0 : i0 + chunk_size]) if id_arr is not None else None
@@ -1031,12 +1255,17 @@ class SphericalIVFIndex:
                 Xc.shape[0],
                 int(n_threads),
             )
-            _check_status(rc, "dot_sph_ivf_add")
+            try:
+                _check_status(rc, "dot_sph_ivf_add")
+            except Exception as exc:
+                exc.inserted_count = committed  # type: ignore[attr-defined]
+                raise
             if id_arr is not None:
                 self._has_custom_ids = True
+            committed += Xc.shape[0]
 
     def remove_ids(self, ids: Iterable[int] | np.ndarray) -> int:
-        arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64).ravel())
+        arr = _coerce_strict_int64_1d(ids, expected_len=None, name="ids")
         if arr.size == 0:
             return 0
         removed = ctypes.c_int32(0)
@@ -1188,6 +1417,8 @@ class SphericalIVFIndex:
         _check_status(rc, "dot_sph_ivf_save")
         meta = {
             "format": "DOT_SPHERICAL_IVF_SVDB3",
+            "schema_version": 3,
+            "generation_id": uuid.uuid4().hex,
             "version": __version__,
             "dim": self.dim,
             "eff_dim": self.eff_dim,
@@ -1204,7 +1435,7 @@ class SphericalIVFIndex:
             "ntotal": self.ntotal,
             "has_custom_ids": self._has_custom_ids,
         }
-        (p / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _write_text_atomic(p / "manifest.json", json.dumps(meta, indent=2))
 
     @classmethod
     def load(cls, path: str | Path, mmap: bool = False, verify_crc: bool = True) -> "SphericalIVFIndex":
@@ -1318,7 +1549,13 @@ class SphericalHNSWIndex:
 
     @property
     def ram_bytes(self) -> int:
+        """Logical size in bytes of active index payload buffers (excludes vector capacity slack & OS RSS overhead)."""
         return int(_LIB.dot_sph_hnsw_ram_bytes(self._handle)) if self._handle else 0
+
+    @property
+    def payload_bytes(self) -> int:
+        """Alias for `ram_bytes` (logical payload size of active index buffers)."""
+        return self.ram_bytes
 
     @property
     def reachable_layer0(self) -> int:
@@ -1340,6 +1577,7 @@ class SphericalHNSWIndex:
 
         f32p = ctypes.POINTER(ctypes.c_float)
         i64p = ctypes.POINTER(ctypes.c_int64)
+        committed = 0
         for i0 in range(0, X.shape[0], chunk_size):
             Xc = np.ascontiguousarray(X[i0 : i0 + chunk_size], dtype=np.float32)
             ic = np.ascontiguousarray(id_arr[i0 : i0 + chunk_size]) if id_arr is not None else None
@@ -1350,12 +1588,17 @@ class SphericalHNSWIndex:
                 Xc.shape[0],
                 int(n_threads),
             )
-            _check_status(rc, "dot_sph_hnsw_add")
+            try:
+                _check_status(rc, "dot_sph_hnsw_add")
+            except Exception as exc:
+                exc.inserted_count = committed  # type: ignore[attr-defined]
+                raise
             if id_arr is not None:
                 self._has_custom_ids = True
+            committed += Xc.shape[0]
 
     def remove_ids(self, ids: Iterable[int] | np.ndarray) -> int:
-        arr = np.ascontiguousarray(np.asarray(list(ids) if not isinstance(ids, np.ndarray) else ids, dtype=np.int64).ravel())
+        arr = _coerce_strict_int64_1d(ids, expected_len=None, name="ids")
         if arr.size == 0:
             return 0
         removed = ctypes.c_int32(0)
@@ -1493,6 +1736,8 @@ class SphericalHNSWIndex:
         _check_status(rc, "dot_sph_hnsw_save")
         meta = {
             "format": "DOT_SPHERICAL_HNSW_SVDB3",
+            "schema_version": 3,
+            "generation_id": uuid.uuid4().hex,
             "version": __version__,
             "dim": self.dim,
             "eff_dim": self.eff_dim,
@@ -1507,7 +1752,7 @@ class SphericalHNSWIndex:
             "ntotal": self.ntotal,
             "has_custom_ids": self._has_custom_ids,
         }
-        (p / "manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _write_text_atomic(p / "manifest.json", json.dumps(meta, indent=2))
 
     @classmethod
     def load(cls, path: str | Path, mmap: bool = False, verify_crc: bool = True) -> "SphericalHNSWIndex":

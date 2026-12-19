@@ -1,11 +1,11 @@
-# DOT Spherical VecDB v2.3.0: Zero-Padding 4-Bit Vector Search Engine
+# DOT Spherical VecDB v2.4.0: Zero-Padding 4-Bit Vector Search Engine
 
 **Author:** Igor M. Zhuk ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388))  
 **Release Date:** December 16, 2026  
-**Document:** Main Release Article for v2.3.0 (architecture, 99K and 1M real CPU benchmarks, method comparison, and limitations)  
-**Related Documents:** [Concise README (EN)](../README.md) · [Technical Note (EN)](../docs/TECHNICAL_NOTE_EN.md) · [Статья о релизе (RU)](ARTICLE_RU.md) · [Preprint Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1)  
+**Document:** Main Release Article for v2.4.0 (architecture, 99K and 1M real CPU benchmarks, method comparison, and limitations)  
+**Related Documents:** [Concise README (EN)](../README.md) · [Technical Note (EN)](../docs/TECHNICAL_NOTE_EN.md) · [Статья о релизе (RU)](ARTICLE_RU.md) · [Preprint Hexagon 2612.00749v1](https://hexagonmath.org/2612.00749v1)  
 **Repository & Archive:** [GitHub: Nondual-Observer/dot-spherical-vecdb](https://github.com/Nondual-Observer/dot-spherical-vecdb) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
-**Theoretical Foundation (DOT):** *Distinction-Observable Theory* ([Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
+**Theoretical Foundation (DOT):** *Distinction-Observable Theory* ([Part I: 2612.00140v1](https://hexagonmath.org/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
 **Patent Application (FIPS, RU):** No. 2026138011 (priority date December 6, 2026).
 
 ---
@@ -16,9 +16,9 @@ Production text embedding models rarely use power-of-two widths. In practice, ve
 
 An alternative path uses dense random orthogonal rotations, as in RaBitQ [Gao & Long, 2024; Gao et al., 2024]. Dense rotation preserves accuracy at arbitrary widths, yet every query must multiply by a full $D \times D$ matrix, adding memory overhead for the transform and raising single-query latency.
 
-The goal of **DOT Spherical VecDB v2.3.0** is to combine three properties inside a standalone C++17 search engine with zero external C++ dependencies: zero padding across non-power-of-two widths, $O(D \log D)$ orthogonal rotation, and direct inner-product evaluation on packed 4-bit nibbles without unpacking to 32-bit floats.
+The goal of **DOT Spherical VecDB v2.4.0** is to combine three properties inside a standalone C++17 search engine with zero external C++ dependencies: zero padding across non-power-of-two widths, $O(D \log D)$ orthogonal rotation, and direct inner-product evaluation on packed 4-bit nibbles without unpacking to 32-bit floats.
 
-In this article, we evaluate DOT Spherical VecDB v2.3.0 head-to-head on a single CPU against five open baselines:
+In this article, we evaluate DOT Spherical VecDB v2.4.0 head-to-head on a single CPU against five open baselines:
 
 - **FAISS RaBitQ (4-bit):** official Meta FAISS 1.16 [Douze et al., 2024] in inverted-file (`IndexIVFRaBitQFastScan`) and graph (`IndexHNSWRaBitQ`) configurations with dense random rotation.
 - **Dyadic FWHT ($2^k$):** the same 4-bit graph and linear pipeline, constrained to power-of-two padding (1536 padded to 2048, 2560 padded to 4096).
@@ -32,14 +32,14 @@ Every R@10 score is measured against exact 32-bit ground truth over 1,000 strict
 
 ## 2. Engine Architecture and Zero-Padding Layout
 
-Release v2.3.0 replaces the earlier monolithic prototype with a modular C++17 core behind a stable 73-symbol C99 ABI and zero external C++ library dependencies. The build selects a bit-exact SIMD backend for the host processor: ARM64 NEON, x86_64 AVX2, or portable C++17.
+Release v2.4.0 builds on the modular C++17 core behind a stable 74-symbol C99 ABI and zero external C++ library dependencies. Main translation units target baseline ISA while runtime CPUID and HWCAP dispatch selects a bit-exact SIMD backend for the host processor (ARM64 NEON, x86_64 AVX2, or portable C++17), paired with transactional OOM rollback across Flat, IVF, and HNSW insertion paths.
 
-Four design choices distinguish the v2.3.0 engine from conventional quantized indices:
+Four design choices distinguish the v2.4.0 engine from conventional quantized indices:
 
 1. **Non-power-of-two Paley Type-II orthogonal operators.** Instead of dyadic $2^k$ transforms, rotation is built from self-inverse Paley Type-II Hadamard cores $H_{12}$ (over $\mathbb{F}_5$), $H_{20}$ (over $\mathbb{F}_9$), $H_{52}$ (over $\mathbb{F}_{25}$), and a two-block orthogonal seam [Paley, 1933]. This factorization covers all 256 multiples of 32 up to 8192 with 0% padding and zero codebook training.
 2. **Anisotropic polar cone and optional 5-bit residual.** Real embedding corpora cluster inside a narrow cone around a global mean pole. Extracting the pole projection into one 16-bit scalar before rotation raises raw 4-bit recall by 2 – 9 percentage points, and an optional 1-bit-per-dimension $E_8$-240 lattice residual lifts recall to 97.3 – 97.5% without storing raw vectors.
-3. **In-register SIMD scoring and list-major grouped traversal.** All 16 Lloyd-Max centroids [Lloyd, 1982] remain resident inside one 128-bit SIMD register. In v2.3.0, the inverted file uses list-major CSR storage with grouped scoring over two vectors and four queries at once, raising IVF throughput more than 3x over v2.2.
-4. **64-byte aligned `SVDB3` storage with zero-copy `mmap`.** The persistence format stores 64-byte aligned sections with 64-bit addressing above 4 GB, 64 MB chunked I/O, and CRC-32C checksums. Opening a persisted index via `mmap` without full CRC verification takes 0.5 – 0.8 ms at 99K vectors and 9.8 – 17.3 ms at 1M vectors; enabling full CRC-32C verification takes 0.54 – 1.11 s at 1M scale. HNSW persistence records layer-0 spanning-tree pins so incremental inserts after reload preserve full graph reachability.
+3. **In-register SIMD scoring and list-major grouped traversal.** All 16 Lloyd-Max centroids [Lloyd, 1982] remain resident inside one 128-bit SIMD register. The inverted file uses list-major CSR storage with grouped scoring over two vectors and four queries at once, raising IVF throughput more than 3x over v2.2.
+4. **64-byte aligned `SVDB3` storage with zero-copy `mmap`.** The persistence format stores 64-byte aligned sections with 64-bit addressing above 4 GB, 64 MB chunked I/O, and 64-bit FNV-1a integrity checksums (detecting accidental corruption and truncation; not a cryptographic MAC). Opening a persisted index via `mmap` without full checksum verification takes 0.5 – 0.8 ms at 99K vectors and 9.8 – 17.3 ms at 1M vectors; enabling full 64-bit FNV-1a verification takes 0.54 – 1.11 s at 1M scale. HNSW persistence records layer-0 spanning-tree pins so incremental inserts after reload preserve full graph reachability.
 
 ![Index memory footprint across four embedding widths (EN)](../cards/card_vecdb_01_ram_padding_en.png)
 
@@ -136,13 +136,13 @@ Each index family is strongest under a specific workload constraint. The table b
 Explicit operating boundaries help pick the right index tier before deployment:
 
 1. **Raw 4-bit recall ceiling.** Without reranking, pure 4-bit spherical codes plateau around 96.4 – 97.2% recall on real 1536d embeddings. Workloads requiring 98 – 99%+ should enable either the 1-bit $E_8$-240 residual (up to 97.5%) or optional FP16 reranking (98.1 – 99.1%).
-2. **`mmap` startup vs. CRC-32C verification.** Opening a persisted `SVDB3` index via `mmap` without full CRC verification takes 0.5 – 0.8 ms at 99K vectors and 9.8 – 17.3 ms at 1M vectors due to bounds validation on ID arrays. Enabling full CRC-32C verification guards against storage corruption at a startup cost of 55 – 105 ms (99K) and 0.54 – 1.11 s (1M).
-3. **1-bit to 4-bit flat cascade at 1M scale.** On Apple M1 Max (8 threads), full 4-bit flat scanning in v2.3.0 dropped to 7.05 ms per query on 1M vectors (440 QPS at batch 64), outpacing the 1-bit shortlist cascade with single-thread candidate sorting (10.44 ms vs. 7.05 ms). At million scale, IVF and HNSW are the primary sublinear search tiers.
+2. **`mmap` startup vs. 64-bit FNV-1a verification.** Opening a persisted `SVDB3` index via `mmap` without full checksum verification takes 0.5 – 0.8 ms at 99K vectors and 9.8 – 17.3 ms at 1M vectors due to bounds validation on ID arrays. Enabling full 64-bit FNV-1a verification guards against accidental storage corruption and truncation at a startup cost of 55 – 105 ms (99K) and 0.54 – 1.11 s (1M).
+3. **1-bit to 4-bit flat cascade at 1M scale.** On Apple M1 Max (8 threads), full 4-bit flat scanning dropped to 7.05 ms per query on 1M vectors (440 QPS at batch 64), outpacing the 1-bit shortlist cascade with single-thread candidate sorting (10.44 ms vs. 7.05 ms). At million scale, IVF and HNSW are the primary sublinear search tiers.
 4. **License scope.** Source code, the `SVDB3` format, and documentation are released under the **DOT Spherical VecDB Non-Commercial Research License v1.0** ([`LICENSE`](../LICENSE)). **No patent license is granted for commercial use.**
 
 ### Summary
 
-DOT Spherical VecDB v2.3.0 eliminates power-of-two padding waste without training or external dependencies, fitting one million real 1536d embeddings into 0.77 – 0.88 GB on a standard CPU. Against Meta FAISS 1.16 RaBitQ 4-bit, it accelerates IVF search 2.1 – 3.0x across 1M and 99K benchmarks, nearly doubles HNSW throughput at matched recall, and gains +8.7 percentage points of recall on anisotropic Cohere-768 1M embeddings. Every file and benchmark certificate is checksummed in [`SHA256SUMS.txt`](../SHA256SUMS.txt).
+DOT Spherical VecDB v2.4.0 eliminates power-of-two padding waste without training or external dependencies, fitting one million real 1536d embeddings into 0.77 – 0.88 GB on a standard CPU. Against Meta FAISS 1.16 RaBitQ 4-bit, it accelerates IVF search 2.1 – 3.0x across 1M and 99K benchmarks, nearly doubles HNSW throughput at matched recall, and gains +8.7 percentage points of recall on anisotropic Cohere-768 1M embeddings. Every file and benchmark certificate is checksummed in [`SHA256SUMS.txt`](../SHA256SUMS.txt).
 
 ### Integrity Verification and Reproducibility
 
@@ -166,4 +166,4 @@ All charts and tables derive directly from the verified JSON certificates:
 7. J. Gao, Y. Gou, Y. Xu, Y. Yang, C. Long, R. C.-W. Wong (2024). *Practical and Asymptotically Optimal Quantization of High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor Search*. [arXiv:2409.09913](https://arxiv.org/abs/2409.09913).
 8. A. Zandieh, M. Daliri, M. Hadian, V. Mirrokni (2025). *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate*. [arXiv:2504.19874](https://arxiv.org/abs/2504.19874).
 9. E. Jääsaari, V. Hyvönen, M. Ceccarello, T. Roos, M. Aumüller (2025). *VIBE: Vector Index Benchmark for Embeddings*. [arXiv:2505.17810](https://arxiv.org/abs/2505.17810).
-10. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases*. [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596).
+10. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases*. [Hexagon 2612.00749v1](https://hexagonmath.org/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596).

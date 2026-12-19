@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -310,20 +310,39 @@ def decompose_paley2(dim: int) -> Tuple[Tuple[int, int], ...]:
     raise ValueError(f"No 1-block or 2-block Paley-II decomposition for dim={dim}")
 
 
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+
+
+def _splitmix64(x: int) -> int:
+    """Stateless 64-bit SplitMix64 mixing function (bit-identical to `dot_sph::splitmix64` in C++)."""
+    x = (x + 0x9E3779B97F4A7C15) & _U64_MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+    return (x ^ (x >> 31)) & _U64_MASK
+
+
 @lru_cache(maxsize=128)
 def get_sign_flip(dim: int, seed: int = 20261204) -> np.ndarray:
-    """Cached deterministic Rademacher sign vector s in {-1, +1}^dim."""
-    rng = np.random.default_rng(seed + dim)
-    s = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=dim)
+    """Cached deterministic SplitMix64 Rademacher sign vector s in {-1, +1}^dim (bit-identical to C++ PaleyPlan)."""
+    s = np.empty(dim, dtype=np.float32)
+    h = _splitmix64(((int(seed) & 0xFFFFFFFF) + int(dim)) & _U64_MASK)
+    for j in range(dim):
+        if (j & 63) == 0:
+            h = _splitmix64(h)
+        s[j] = 1.0 if ((h >> (j & 63)) & 1) else -1.0
     s.setflags(write=False)
     return s
 
 
 @lru_cache(maxsize=128)
 def _get_seam_signs(dim: int, seed: int = 20261204) -> np.ndarray:
-    """Cached secondary sign vector for 2-block seam mixing."""
-    rng = np.random.default_rng(seed + dim + 7919)
-    s = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=dim)
+    """Cached secondary SplitMix64 sign vector for 2-block seam mixing (bit-identical to C++ PaleyPlan)."""
+    s = np.empty(dim, dtype=np.float32)
+    h = _splitmix64(((int(seed) & 0xFFFFFFFF) + int(dim) + 7919) & _U64_MASK)
+    for j in range(dim):
+        if (j & 63) == 0:
+            h = _splitmix64(h)
+        s[j] = 1.0 if ((h >> (j & 63)) & 1) else -1.0
     s.setflags(write=False)
     return s
 
@@ -344,16 +363,15 @@ def _apply_paley_block_inplace(Y_blk: np.ndarray, m: int, p: int) -> None:
     Y_blk[:] = V.reshape(N, m * p)
 
 
-def _apply_seam_butterfly_inplace(Y: np.ndarray, len1: int, len2: int, seed: int, inverse: bool) -> None:
+def _apply_seam_butterfly_inplace(Y: np.ndarray, len1: int, len2: int, seed: Optional[int], inverse: bool) -> None:
     """
     2-stage orthogonal seam butterfly mixing BOTH head and tail of block 1 with block 2.
-    For pure Paley-II (seed == 0), uses pure symmetric Hadamard butterfly (strictly self-inverse
-    when len1 == len2, and exact orthogonal transpose in general).
+    When `seed is None`, uses pure symmetric Hadamard butterfly without diagonal seam signs.
     """
     half_mix = min(len1, len2)
     off2 = len1
     inv_s2 = np.float32(1.0 / math.sqrt(2.0))
-    s2 = _get_seam_signs(len1 + len2, seed) if seed != 0 else None
+    s2 = _get_seam_signs(len1 + len2, seed) if seed is not None else None
 
     if not inverse:
         a = Y[:, :half_mix] * s2[:half_mix] if s2 is not None else Y[:, :half_mix].copy()
@@ -404,7 +422,7 @@ def paley2_transform(X: np.ndarray, use_sign_flip: bool = False, seed: int = 202
     if len(blocks) == 2:
         len1 = blocks[0][0] * blocks[0][1]
         len2 = blocks[1][0] * blocks[1][1]
-        _apply_seam_butterfly_inplace(Y, len1, len2, seed if use_sign_flip else 0, inverse=False)
+        _apply_seam_butterfly_inplace(Y, len1, len2, seed if use_sign_flip else None, inverse=False)
 
     return Y.reshape(orig_shape)
 
@@ -422,7 +440,7 @@ def paley2_inverse(Y: np.ndarray, use_sign_flip: bool = False, seed: int = 20261
     if len(blocks) == 2:
         len1 = blocks[0][0] * blocks[0][1]
         len2 = blocks[1][0] * blocks[1][1]
-        _apply_seam_butterfly_inplace(Z, len1, len2, seed if use_sign_flip else 0, inverse=True)
+        _apply_seam_butterfly_inplace(Z, len1, len2, seed if use_sign_flip else None, inverse=True)
 
     off = 0
     for m, p in blocks:

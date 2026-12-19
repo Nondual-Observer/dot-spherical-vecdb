@@ -2,7 +2,7 @@ Bootstrap: localimage
 From: base.sif
 
 %post
-  git clone --depth 1 --branch v2.3.0 https://github.com/Nondual-Observer/dot-spherical-vecdb.git /opt/dot-spherical-vecdb
+  git clone --depth 1 --branch v2.4.0 https://github.com/Nondual-Observer/dot-spherical-vecdb.git /opt/dot-spherical-vecdb
   cd /opt/dot-spherical-vecdb || exit 1
   git config --global --add safe.directory /opt/dot-spherical-vecdb
   make clean && make

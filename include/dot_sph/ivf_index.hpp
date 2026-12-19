@@ -227,19 +227,32 @@ public:
             if (staging_count_ > INT32_MAX - N) return Status::kErrOutOfMem;
             const size_t old_s = static_cast<size_t>(staging_count_);
             const size_t new_s = old_s + static_cast<size_t>(N);
-            staging_raw_.resize(new_s * static_cast<size_t>(rdim));
-            std::memcpy(staging_raw_.data() + old_s * static_cast<size_t>(rdim), X_raw, static_cast<size_t>(N) * rdim * sizeof(float));
-            if (ids != nullptr || !staging_ids_.empty()) {
-                if (staging_ids_.empty() && old_s > 0) {
-                    staging_ids_.resize(old_s);
-                    for (size_t i = 0; i < old_s; ++i) staging_ids_[i] = static_cast<int64_t>(i);
+            const bool had_s_ids = !staging_ids_.empty();
+            try {
+                staging_raw_.resize(new_s * static_cast<size_t>(rdim));
+                std::memcpy(staging_raw_.data() + old_s * static_cast<size_t>(rdim), X_raw, static_cast<size_t>(N) * rdim * sizeof(float));
+                if (ids != nullptr || had_s_ids) {
+                    if (!had_s_ids && old_s > 0) {
+                        staging_ids_.resize(old_s);
+                        for (size_t i = 0; i < old_s; ++i) staging_ids_[i] = static_cast<int64_t>(i);
+                    }
+                    staging_ids_.resize(new_s);
+                    if (ids != nullptr) {
+                        std::memcpy(staging_ids_.data() + old_s, ids, static_cast<size_t>(N) * sizeof(int64_t));
+                    } else {
+                        for (size_t i = old_s; i < new_s; ++i) staging_ids_[i] = static_cast<int64_t>(i);
+                    }
                 }
-                staging_ids_.resize(new_s);
-                if (ids != nullptr) {
-                    std::memcpy(staging_ids_.data() + old_s, ids, static_cast<size_t>(N) * sizeof(int64_t));
-                } else {
-                    for (size_t i = old_s; i < new_s; ++i) staging_ids_[i] = static_cast<int64_t>(i);
-                }
+            } catch (const std::bad_alloc&) {
+                staging_raw_.resize(old_s * static_cast<size_t>(rdim));
+                if (had_s_ids) staging_ids_.resize(old_s);
+                else staging_ids_.clear();
+                return Status::kErrOutOfMem;
+            } catch (...) {
+                staging_raw_.resize(old_s * static_cast<size_t>(rdim));
+                if (had_s_ids) staging_ids_.resize(old_s);
+                else staging_ids_.clear();
+                throw;
             }
             staging_count_ = static_cast<int32_t>(new_s);
             has_staging_.store(true, std::memory_order_release);
@@ -287,10 +300,14 @@ public:
                 }
             }
         } else {
+            if (ext_ids.size() < static_cast<size_t>(ntotal)) {
+                return Status::kErrCorrupt;
+            }
             const int64_t* eid = ext_ids.data();
+            const int32_t lim = ntotal;
             if (n_ids > 16) {
                 std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
-                for (int32_t i = 0; i < ntotal; ++i) {
+                for (int32_t i = 0; i < lim; ++i) {
                     if (id_set.find(eid[i]) != id_set.end()) {
                         size_t w = static_cast<size_t>(i) >> 6;
                         uint64_t m = 1ULL << (static_cast<uint32_t>(i) & 63u);
@@ -298,7 +315,7 @@ public:
                     }
                 }
             } else {
-                for (int32_t i = 0; i < ntotal; ++i) {
+                for (int32_t i = 0; i < lim; ++i) {
                     for (int32_t k = 0; k < n_ids; ++k) {
                         if (eid[i] == target_ids[k]) {
                             size_t w = static_cast<size_t>(i) >> 6;
@@ -330,15 +347,23 @@ public:
         if (!Q_raw || !out_ids || !out_scores || nq <= 0 || top_k <= 0) {
             return Status::kErrInvalidArg;
         }
-        if (has_staging_.load(std::memory_order_acquire)) {
-            WriteLock wlk(rw_mtx_);
-            if (!is_readonly_view && has_staging_.load(std::memory_order_relaxed)) {
-                Status st = flush_staging_unlocked(std::max<int32_t>(1, n_threads));
-                if (st != Status::kOk) return st;
+        // Re-check staging under ReadLock so search never observes an unflushed staging window.
+        ReadLock lk(rw_mtx_, std::defer_lock);
+        while (true) {
+            if (has_staging_.load(std::memory_order_acquire)) {
+                WriteLock wlk(rw_mtx_);
+                if (!is_readonly_view && has_staging_.load(std::memory_order_relaxed)) {
+                    Status st = flush_staging_unlocked(std::max<int32_t>(1, n_threads));
+                    if (st != Status::kOk) return st;
+                }
             }
+            lk.lock();
+            if (!is_readonly_view && has_staging_.load(std::memory_order_relaxed)) {
+                lk.unlock();
+                continue;
+            }
+            break;
         }
-
-        ReadLock lk(rw_mtx_);
         if (ntotal <= 0 || centroids_rot.empty() || nlist <= 0) {
             for (int64_t i = 0; i < static_cast<int64_t>(nq) * top_k; ++i) {
                 out_ids[i] = -1;
@@ -688,87 +713,154 @@ private:
             has_staging_.store(false, std::memory_order_release);
             return Status::kOk;
         }
+        const bool was_trained = is_trained();
+        const int32_t old_nlist = nlist;
+        const float old_mips_scale = mips_norm_scale;
+        const float old_mips_max   = mips_max_norm_;
+        std::vector<float> old_mu_pole;
+        if (!was_trained && !mu_pole.empty()) {
+            try {
+                old_mu_pole = mu_pole;
+            } catch (const std::bad_alloc&) {
+                return Status::kErrOutOfMem;
+            }
+        }
+
         std::vector<float> raw_buf = std::move(staging_raw_);
         std::vector<int64_t> id_buf = std::move(staging_ids_);
         const int32_t cnt = staging_count_;
         staging_count_ = 0;
-        staging_raw_.shrink_to_fit();
-        staging_ids_.shrink_to_fit();
         has_staging_.store(false, std::memory_order_release);
 
-        if (!is_trained()) {
-            Status st = train_raw_unlocked(raw_buf.data(), cnt, kmeans_iters, n_threads);
-            if (st != Status::kOk) return st;
+        auto restore_staging = [&]() noexcept {
+            if (!was_trained) {
+                nlist = old_nlist;
+                centroids_rot.clear();
+                lists.clear();
+                mu_pole = std::move(old_mu_pole);
+                mips_norm_scale = old_mips_scale;
+                mips_max_norm_  = old_mips_max;
+            }
+            staging_raw_ = std::move(raw_buf);
+            staging_ids_ = std::move(id_buf);
+            staging_count_ = cnt;
+            has_staging_.store(true, std::memory_order_release);
+        };
+
+        try {
+            if (!is_trained()) {
+                Status st = train_raw_unlocked(raw_buf.data(), cnt, kmeans_iters, n_threads);
+                if (st != Status::kOk) {
+                    restore_staging();
+                    return st;
+                }
+            }
+            Status st = add_raw_trained_unlocked(
+                raw_buf.data(), id_buf.empty() ? nullptr : id_buf.data(), cnt, n_threads
+            );
+            if (st != Status::kOk) {
+                restore_staging();
+                return st;
+            }
+        } catch (const std::bad_alloc&) {
+            restore_staging();
+            return Status::kErrOutOfMem;
+        } catch (...) {
+            restore_staging();
+            throw;
         }
-        return add_raw_trained_unlocked(
-            raw_buf.data(), id_buf.empty() ? nullptr : id_buf.data(), cnt, n_threads
-        );
+        staging_raw_.shrink_to_fit();
+        staging_ids_.shrink_to_fit();
+        return Status::kOk;
     }
 
     Status train_raw_unlocked(const float* X_raw, int32_t N, int32_t n_iters, int32_t n_threads) {
         const int32_t rdim = plan.raw_dim;
         const int32_t edim = plan.eff_dim;
-        if (ntotal == 0) {
-            mips_norm_scale = (metric == Metric::kMips) ? compute_mips_norm_scale(X_raw, N, rdim) : 1.0f;
-            if (use_apl() && !use_local_apl() && mu_pole.empty()) {
-                compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
-            }
-        }
+        const int32_t old_nlist = nlist;
+        const float old_mips_scale = mips_norm_scale;
+        const float old_mips_max   = mips_max_norm_;
+        const bool old_had_pole    = !mu_pole.empty();
 
-        // Subsample up to 65,536 training vectors deterministically
-        const int32_t max_train = 65536;
-        const int32_t n_sub = std::min<int32_t>(N, max_train);
-        std::vector<float> train_rot(static_cast<size_t>(n_sub) * edim, 0.0f);
-
-        const int32_t T = (n_threads <= 1 || n_sub < 256) ? 1 : std::min<int32_t>(std::min<int32_t>(n_threads, 16), n_sub);
-        const bool global_apl = use_apl() && !use_local_apl() && !mu_pole.empty();
-
-        ThreadPool::instance().parallel_for(T, [&](int32_t t) {
-            const int32_t i0 = static_cast<int32_t>((static_cast<int64_t>(n_sub) * t) / T);
-            const int32_t i1 = static_cast<int32_t>((static_cast<int64_t>(n_sub) * (t + 1)) / T);
-            std::vector<float> x_u(static_cast<size_t>(edim), 0.0f);
-            std::vector<float> scratch(static_cast<size_t>(edim), 0.0f);
-            for (int32_t i = i0; i < i1; ++i) {
-                const size_t src_idx = (n_sub == N)
-                    ? static_cast<size_t>(i)
-                    : static_cast<size_t>((static_cast<uint64_t>(i) * static_cast<uint64_t>(N)) / static_cast<uint64_t>(n_sub));
-                const float* row = X_raw + src_idx * static_cast<size_t>(rdim);
-                double n2 = 0.0;
-                for (int32_t j = 0; j < rdim; ++j) {
-                    float v = std::isfinite(row[j]) ? row[j] : 0.0f;
-                    x_u[static_cast<size_t>(j)] = v;
-                    n2 += static_cast<double>(v) * v;
+        try {
+            if (ntotal == 0) {
+                mips_norm_scale = (metric == Metric::kMips) ? compute_mips_norm_scale(X_raw, N, rdim) : 1.0f;
+                if (use_apl() && !use_local_apl() && mu_pole.empty()) {
+                    compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
                 }
-                if (edim > rdim) std::memset(x_u.data() + rdim, 0, static_cast<size_t>(edim - rdim) * sizeof(float));
-                if (n2 > 1e-24) {
-                    const float inv = static_cast<float>(1.0 / std::sqrt(n2));
-                    for (int32_t j = 0; j < rdim; ++j) x_u[static_cast<size_t>(j)] *= inv;
-                    if (global_apl) {
-                        double b = 0.0;
-                        for (int32_t j = 0; j < rdim; ++j) b += static_cast<double>(x_u[static_cast<size_t>(j)]) * mu_pole[static_cast<size_t>(j)];
-                        float bf = static_cast<float>(std::max(-1.0, std::min(1.0, b)));
-                        double u2 = 0.0;
-                        for (int32_t j = 0; j < edim; ++j) {
-                            x_u[static_cast<size_t>(j)] -= bf * mu_pole[static_cast<size_t>(j)];
-                            u2 += static_cast<double>(x_u[static_cast<size_t>(j)]) * x_u[static_cast<size_t>(j)];
-                        }
-                        if (u2 > 1e-24) {
-                            float inv_u = static_cast<float>(1.0 / std::sqrt(u2));
-                            for (int32_t j = 0; j < edim; ++j) x_u[static_cast<size_t>(j)] *= inv_u;
-                        } else {
-                            std::fill(x_u.begin(), x_u.end(), 0.0f);
-                        }
+            }
+
+            // Subsample up to 65,536 training vectors deterministically
+            const int32_t max_train = 65536;
+            const int32_t n_sub = std::min<int32_t>(N, max_train);
+            std::vector<float> train_rot(static_cast<size_t>(n_sub) * edim, 0.0f);
+
+            const int32_t T = (n_threads <= 1 || n_sub < 256) ? 1 : std::min<int32_t>(std::min<int32_t>(n_threads, 16), n_sub);
+            const bool global_apl = use_apl() && !use_local_apl() && !mu_pole.empty();
+
+            ThreadPool::instance().parallel_for(T, [&](int32_t t) {
+                const int32_t i0 = static_cast<int32_t>((static_cast<int64_t>(n_sub) * t) / T);
+                const int32_t i1 = static_cast<int32_t>((static_cast<int64_t>(n_sub) * (t + 1)) / T);
+                std::vector<float> x_u(static_cast<size_t>(edim), 0.0f);
+                std::vector<float> scratch(static_cast<size_t>(edim), 0.0f);
+                for (int32_t i = i0; i < i1; ++i) {
+                    const size_t src_idx = (n_sub == N)
+                        ? static_cast<size_t>(i)
+                        : static_cast<size_t>((static_cast<uint64_t>(i) * static_cast<uint64_t>(N)) / static_cast<uint64_t>(n_sub));
+                    const float* row = X_raw + src_idx * static_cast<size_t>(rdim);
+                    double n2 = 0.0;
+                    for (int32_t j = 0; j < rdim; ++j) {
+                        float v = std::isfinite(row[j]) ? row[j] : 0.0f;
+                        x_u[static_cast<size_t>(j)] = v;
+                        n2 += static_cast<double>(v) * v;
                     }
-                    plan.transform_padded_with_scratch(
-                        x_u.data(),
-                        train_rot.data() + static_cast<size_t>(i) * edim,
-                        scratch.data()
-                    );
+                    if (edim > rdim) std::memset(x_u.data() + rdim, 0, static_cast<size_t>(edim - rdim) * sizeof(float));
+                    if (n2 > 1e-24) {
+                        const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+                        for (int32_t j = 0; j < rdim; ++j) x_u[static_cast<size_t>(j)] *= inv;
+                        if (global_apl) {
+                            double b = 0.0;
+                            for (int32_t j = 0; j < rdim; ++j) b += static_cast<double>(x_u[static_cast<size_t>(j)]) * mu_pole[static_cast<size_t>(j)];
+                            float bf = static_cast<float>(std::max(-1.0, std::min(1.0, b)));
+                            double u2 = 0.0;
+                            for (int32_t j = 0; j < edim; ++j) {
+                                x_u[static_cast<size_t>(j)] -= bf * mu_pole[static_cast<size_t>(j)];
+                                u2 += static_cast<double>(x_u[static_cast<size_t>(j)]) * x_u[static_cast<size_t>(j)];
+                            }
+                            if (u2 > 1e-24) {
+                                float inv_u = static_cast<float>(1.0 / std::sqrt(u2));
+                                for (int32_t j = 0; j < edim; ++j) x_u[static_cast<size_t>(j)] *= inv_u;
+                            } else {
+                                std::fill(x_u.begin(), x_u.end(), 0.0f);
+                            }
+                        }
+                        plan.transform_padded_with_scratch(
+                            x_u.data(),
+                            train_rot.data() + static_cast<size_t>(i) * edim,
+                            scratch.data()
+                        );
+                    }
                 }
-            }
-        });
+            });
 
-        train_centroids_rotated_unlocked(train_rot.data(), n_sub, n_iters, plan.seed, n_threads);
+            train_centroids_rotated_unlocked(train_rot.data(), n_sub, n_iters, plan.seed, n_threads);
+        } catch (const std::bad_alloc&) {
+            nlist = old_nlist;
+            centroids_rot.clear();
+            lists.clear();
+            if (!old_had_pole) mu_pole.clear();
+            mips_norm_scale = old_mips_scale;
+            mips_max_norm_  = old_mips_max;
+            return Status::kErrOutOfMem;
+        } catch (...) {
+            nlist = old_nlist;
+            centroids_rot.clear();
+            lists.clear();
+            if (!old_had_pole) mu_pole.clear();
+            mips_norm_scale = old_mips_scale;
+            mips_max_norm_  = old_mips_max;
+            throw;
+        }
         return Status::kOk;
     }
 
@@ -901,185 +993,250 @@ private:
 
     Status add_raw_trained_unlocked(const float* X_raw, const int64_t* ids, int32_t N, int32_t n_threads) {
         if (ntotal > INT32_MAX - N) return Status::kErrOutOfMem;
-        ensure_mutable_lists_unlocked();
 
         const int32_t rdim = plan.raw_dim;
         const int32_t edim = plan.eff_dim;
+        const int32_t half = edim >> 1;
+        const int32_t nb1  = edim >> 3;
+
+        const size_t old_n         = static_cast<size_t>(ntotal);
+        const bool old_had_ext_ids = !ext_ids.empty();
+        const bool old_had_del     = !deleted_bits.empty();
+        const bool old_had_pole    = !mu_pole.empty();
+        const float old_mips_scale = mips_norm_scale;
+        const float old_mips_max   = mips_max_norm_;
+
+        std::vector<size_t> old_list_sz;
+        bool do_mips_rescale = false;
+        float eff_mips_scale = old_mips_scale;
+        float eff_mips_max   = old_mips_max;
+        float mips_ratio     = 1.0f;
+
         if (metric == Metric::kMips) {
             const float bmax = compute_batch_max_norm(X_raw, N, rdim);
             if (bmax > 0.0f) {
-                if (ntotal == 0 || mips_max_norm_ <= 0.0f) {
-                    mips_max_norm_ = bmax;
-                    mips_norm_scale = bmax / 64.0f;
-                } else if (bmax > mips_max_norm_ * 4.0f) {
+                if (ntotal == 0 || eff_mips_max <= 0.0f) {
+                    eff_mips_max   = bmax;
+                    eff_mips_scale = bmax / 64.0f;
+                } else if (bmax > eff_mips_max * 4.0f) {
                     const float new_scale = bmax / 64.0f;
-                    const float ratio = mips_norm_scale / new_scale;
-                    for (auto& L : lists) {
-                        if (!L.alpha4.empty()) rescale_fp16_buffer(L.alpha4.data(), L.alpha4.size(), ratio);
-                        if (!L.beta_apl.empty()) rescale_fp16_buffer(L.beta_apl.data(), L.beta_apl.size(), ratio);
-                        if (!L.alpha1.empty()) rescale_fp16_buffer(L.alpha1.data(), L.alpha1.size(), ratio);
-                    }
-                    if (has_e8())   rescale_fp16_store(e8_alpha, ratio);
-                    if (has_fp16()) rescale_fp16_store(fp16_all, ratio);
-                    mips_norm_scale = new_scale;
-                    mips_max_norm_ = bmax;
-                } else if (bmax > mips_max_norm_) {
-                    mips_max_norm_ = bmax;
+                    mips_ratio      = eff_mips_scale / new_scale;
+                    eff_mips_scale  = new_scale;
+                    eff_mips_max    = bmax;
+                    do_mips_rescale = true;
+                } else if (bmax > eff_mips_max) {
+                    eff_mips_max = bmax;
                 }
-            } else if (ntotal == 0 && mips_max_norm_ <= 0.0f) {
-                mips_norm_scale = 1.0f;
+            } else if (ntotal == 0 && eff_mips_max <= 0.0f) {
+                eff_mips_scale = 1.0f;
             }
         }
-        const float inv_ms = (metric == Metric::kMips && mips_norm_scale > 1e-30f) ? (1.0f / mips_norm_scale) : 1.0f;
 
-        if (use_local_apl()) {
-            // Stream in bounded 16,384-vector chunks so peak scratch RAM stays < 100 MB even on 10M adds!
-            const int32_t kChunk = 16384;
-            std::vector<float> y_rot;
-            std::vector<float> s_scale;
-            std::vector<uint16_t> fp16_chunk;
-
-            for (int32_t off = 0; off < N; off += kChunk) {
-                const int32_t cur = std::min<int32_t>(kChunk, N - off);
-                y_rot.assign(static_cast<size_t>(cur) * edim, 0.0f);
-                s_scale.assign(static_cast<size_t>(cur), 0.0f);
-                if (has_fp16()) fp16_chunk.assign(static_cast<size_t>(cur) * edim, 0u);
-
-                const int32_t T = (n_threads <= 1 || cur < 256) ? 1 : std::min<int32_t>(std::min<int32_t>(n_threads, 16), cur);
-                ThreadPool::instance().parallel_for(T, [&](int32_t t) {
-                    const int32_t i0 = static_cast<int32_t>((static_cast<int64_t>(cur) * t) / T);
-                    const int32_t i1 = static_cast<int32_t>((static_cast<int64_t>(cur) * (t + 1)) / T);
-                    std::vector<float> xu(static_cast<size_t>(edim), 0.0f);
-                    std::vector<float> scratch(static_cast<size_t>(edim), 0.0f);
-                    for (int32_t i = i0; i < i1; ++i) {
-                        const float* src = X_raw + static_cast<size_t>(off + i) * rdim;
-                        double n2 = 0.0;
-                        for (int32_t j = 0; j < rdim; ++j) {
-                            float v = std::isfinite(src[j]) ? src[j] : 0.0f;
-                            xu[static_cast<size_t>(j)] = v;
-                            n2 += static_cast<double>(v) * v;
-                        }
-                        if (edim > rdim) std::memset(xu.data() + rdim, 0, static_cast<size_t>(edim - rdim) * sizeof(float));
-                        const bool is_zero = (n2 < 1e-24);
-                        const float norm = is_zero ? 0.0f : static_cast<float>(std::sqrt(n2));
-                        const float inv_n = is_zero ? 0.0f : (1.0f / norm);
-
-                        // Exact unified MIPS scale on FP16 rerank ([P0-1] fix!)
-                        if (has_fp16()) {
-                            uint16_t* dst16 = fp16_chunk.data() + static_cast<size_t>(i) * edim;
-                            const float fp16_mul = (metric == Metric::kMips) ? inv_ms : inv_n;
-                            for (int32_t j = 0; j < rdim; ++j) {
-                                dst16[j] = is_zero ? 0u : f32_to_fp16_bits_clamped(xu[static_cast<size_t>(j)] * fp16_mul);
-                            }
-                            for (int32_t j = rdim; j < edim; ++j) dst16[j] = 0u;
-                        }
-                        if (is_zero) {
-                            s_scale[static_cast<size_t>(i)] = 0.0f;
-                            continue;
-                        }
-                        s_scale[static_cast<size_t>(i)] = (metric == Metric::kMips) ? (norm * inv_ms) : 1.0f;
-                        for (int32_t j = 0; j < rdim; ++j) xu[static_cast<size_t>(j)] *= inv_n;
-                        plan.transform_padded_with_scratch(
-                            xu.data(), y_rot.data() + static_cast<size_t>(i) * edim, scratch.data()
-                        );
-                    }
-                });
-
-                append_rotated_local_apl_unlocked(
-                    y_rot.data(), s_scale.data(),
-                    has_fp16() ? fp16_chunk.data() : nullptr,
-                    ids ? (ids + off) : nullptr, cur, n_threads
-                );
+        auto rollback_trained = [&]() noexcept {
+            ntotal = static_cast<int32_t>(old_n);
+            if (old_had_ext_ids) ext_ids.vec().resize(old_n); else ext_ids.clear();
+            if (old_had_del) deleted_bits.vec().resize((old_n + 63u) >> 6); else deleted_bits.clear();
+            if (has_e8()) {
+                if (e8_codes.vec().size() > old_n * static_cast<size_t>(nb1)) e8_codes.vec().resize(old_n * static_cast<size_t>(nb1));
+                if (e8_alpha.vec().size() > old_n) e8_alpha.vec().resize(old_n);
             }
-            return Status::kOk;
-        }
+            if (has_fp16() && fp16_all.vec().size() > old_n * static_cast<size_t>(edim)) {
+                fp16_all.vec().resize(old_n * static_cast<size_t>(edim));
+            }
+            const size_t lc = std::min(lists.size(), old_list_sz.size());
+            for (size_t c = 0; c < lc; ++c) {
+                auto& L = lists[c];
+                const size_t sz = old_list_sz[c];
+                if (L.ids.size() > sz) L.ids.resize(sz);
+                if (L.packed4.size() > sz * static_cast<size_t>(half)) L.packed4.resize(sz * static_cast<size_t>(half));
+                if (L.alpha4.size() > sz) L.alpha4.resize(sz);
+                if (L.beta_apl.size() > sz) L.beta_apl.resize(sz);
+                if (L.packed1.size() > sz * static_cast<size_t>(nb1)) L.packed1.resize(sz * static_cast<size_t>(nb1));
+                if (L.alpha1.size() > sz) L.alpha1.resize(sz);
+            }
+            if (!old_had_pole) mu_pole.clear();
+            mips_norm_scale = old_mips_scale;
+            mips_max_norm_  = old_mips_max;
+        };
 
-        // Global-APL or Non-APL IVF mode
-        const int32_t half = edim >> 1;
-        const int32_t nb1  = edim >> 3;
-        if (use_apl() && mu_pole.empty()) {
-            compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
-        }
-        const int32_t kChunk = 16384;
-        for (int32_t off = 0; off < N; off += kChunk) {
-            const int32_t cur = std::min<int32_t>(kChunk, N - off);
-            std::vector<uint8_t> p4(static_cast<size_t>(cur) * half);
-            std::vector<uint16_t> a4(static_cast<size_t>(cur));
-            std::vector<uint16_t> b4(use_apl() ? static_cast<size_t>(cur) : 0);
-            std::vector<uint8_t> p1(has_1bit() ? static_cast<size_t>(cur) * nb1 : 0);
-            std::vector<uint16_t> a1(has_1bit() ? static_cast<size_t>(cur) : 0);
-            std::vector<uint8_t> ce8(has_e8() ? static_cast<size_t>(cur) * nb1 : 0);
-            std::vector<uint16_t> ae8(has_e8() ? static_cast<size_t>(cur) : 0);
-            std::vector<uint16_t> fp16(has_fp16() ? static_cast<size_t>(cur) * edim : 0);
-            std::vector<float> y_rot(static_cast<size_t>(cur) * edim, 0.0f);
+        try {
+            ensure_mutable_lists_unlocked();
+            old_list_sz.resize(lists.size());
+            for (size_t c = 0; c < lists.size(); ++c) old_list_sz[c] = lists[c].ids.size();
 
-            const bool apl_active = use_apl() && !mu_pole.empty();
-            encode_global_batch_cpp(
-                X_raw + static_cast<size_t>(off) * rdim, cur, plan, metric, mips_norm_scale,
-                apl_active, apl_active ? mu_pole.data() : nullptr, nullptr,
-                has_1bit(), has_e8(), has_fp16(), n_threads,
-                p4.data(), a4.data(),
-                use_apl()  ? b4.data()   : nullptr,
-                has_1bit() ? p1.data()   : nullptr,
-                has_1bit() ? a1.data()   : nullptr,
-                has_e8()   ? ce8.data()  : nullptr,
-                has_e8()   ? ae8.data()  : nullptr,
-                has_fp16() ? fp16.data() : nullptr
-            );
+            const float inv_ms = (metric == Metric::kMips && eff_mips_scale > 1e-30f) ? (1.0f / eff_mips_scale) : 1.0f;
 
-            // Compute rotated routing vectors
-            const int32_t T = (n_threads <= 1 || cur < 256) ? 1 : std::min<int32_t>(std::min<int32_t>(n_threads, 16), cur);
-            ThreadPool::instance().parallel_for(T, [&](int32_t t) {
-                const int32_t i0 = static_cast<int32_t>((static_cast<int64_t>(cur) * t) / T);
-                const int32_t i1 = static_cast<int32_t>((static_cast<int64_t>(cur) * (t + 1)) / T);
-                std::vector<float> xu(static_cast<size_t>(edim), 0.0f);
-                std::vector<float> scratch(static_cast<size_t>(edim), 0.0f);
-                for (int32_t i = i0; i < i1; ++i) {
-                    const float* src = X_raw + static_cast<size_t>(off + i) * rdim;
-                    double n2 = 0.0;
-                    for (int32_t j = 0; j < rdim; ++j) {
-                        float v = std::isfinite(src[j]) ? src[j] : 0.0f;
-                        xu[static_cast<size_t>(j)] = v;
-                        n2 += static_cast<double>(v) * v;
-                    }
-                    if (edim > rdim) std::memset(xu.data() + rdim, 0, static_cast<size_t>(edim - rdim) * sizeof(float));
-                    if (n2 > 1e-24) {
-                        float inv_n = static_cast<float>(1.0 / std::sqrt(n2));
-                        for (int32_t j = 0; j < rdim; ++j) xu[static_cast<size_t>(j)] *= inv_n;
-                        if (use_apl() && !mu_pole.empty()) {
-                            double b_exact = 0.0;
+            if (use_local_apl()) {
+                // Stream in bounded 16,384-vector chunks so peak scratch RAM stays < 100 MB even on 10M adds!
+                const int32_t kChunk = 16384;
+                std::vector<float> y_rot;
+                std::vector<float> s_scale;
+                std::vector<uint16_t> fp16_chunk;
+
+                for (int32_t off = 0; off < N; off += kChunk) {
+                    const int32_t cur = std::min<int32_t>(kChunk, N - off);
+                    y_rot.assign(static_cast<size_t>(cur) * edim, 0.0f);
+                    s_scale.assign(static_cast<size_t>(cur), 0.0f);
+                    if (has_fp16()) fp16_chunk.assign(static_cast<size_t>(cur) * edim, 0u);
+
+                    const int32_t T = (n_threads <= 1 || cur < 256) ? 1 : std::min<int32_t>(std::min<int32_t>(n_threads, 16), cur);
+                    ThreadPool::instance().parallel_for(T, [&](int32_t t) {
+                        const int32_t i0 = static_cast<int32_t>((static_cast<int64_t>(cur) * t) / T);
+                        const int32_t i1 = static_cast<int32_t>((static_cast<int64_t>(cur) * (t + 1)) / T);
+                        std::vector<float> xu(static_cast<size_t>(edim), 0.0f);
+                        std::vector<float> scratch(static_cast<size_t>(edim), 0.0f);
+                        for (int32_t i = i0; i < i1; ++i) {
+                            const float* src = X_raw + static_cast<size_t>(off + i) * rdim;
+                            double n2 = 0.0;
                             for (int32_t j = 0; j < rdim; ++j) {
-                                b_exact += static_cast<double>(xu[static_cast<size_t>(j)]) * static_cast<double>(mu_pole[static_cast<size_t>(j)]);
+                                float v = std::isfinite(src[j]) ? src[j] : 0.0f;
+                                xu[static_cast<size_t>(j)] = v;
+                                n2 += static_cast<double>(v) * v;
                             }
-                            const float bf = static_cast<float>(std::max(-1.0, std::min(1.0, b_exact)));
-                            double u2 = 0.0;
-                            for (int32_t j = 0; j < edim; ++j) {
-                                xu[static_cast<size_t>(j)] -= bf * mu_pole[static_cast<size_t>(j)];
-                                u2 += static_cast<double>(xu[static_cast<size_t>(j)]) * xu[static_cast<size_t>(j)];
+                            if (edim > rdim) std::memset(xu.data() + rdim, 0, static_cast<size_t>(edim - rdim) * sizeof(float));
+                            const bool is_zero = (n2 < 1e-24);
+                            const float norm = is_zero ? 0.0f : static_cast<float>(std::sqrt(n2));
+                            const float inv_n = is_zero ? 0.0f : (1.0f / norm);
+
+                            // Exact unified MIPS scale on FP16 rerank ([P0-1] fix!)
+                            if (has_fp16()) {
+                                uint16_t* dst16 = fp16_chunk.data() + static_cast<size_t>(i) * edim;
+                                const float fp16_mul = (metric == Metric::kMips) ? inv_ms : inv_n;
+                                for (int32_t j = 0; j < rdim; ++j) {
+                                    dst16[j] = is_zero ? 0u : f32_to_fp16_bits_clamped(xu[static_cast<size_t>(j)] * fp16_mul);
+                                }
+                                for (int32_t j = rdim; j < edim; ++j) dst16[j] = 0u;
                             }
-                            if (u2 > 1e-24) {
-                                float inv_u = static_cast<float>(1.0 / std::sqrt(u2));
-                                for (int32_t j = 0; j < edim; ++j) xu[static_cast<size_t>(j)] *= inv_u;
-                            } else {
-                                std::fill(xu.begin(), xu.end(), 0.0f);
+                            if (is_zero) {
+                                s_scale[static_cast<size_t>(i)] = 0.0f;
+                                continue;
+                            }
+                            s_scale[static_cast<size_t>(i)] = (metric == Metric::kMips) ? (norm * inv_ms) : 1.0f;
+                            for (int32_t j = 0; j < rdim; ++j) xu[static_cast<size_t>(j)] *= inv_n;
+                            plan.transform_padded_with_scratch(
+                                xu.data(), y_rot.data() + static_cast<size_t>(i) * edim, scratch.data()
+                            );
+                        }
+                    });
+
+                    append_rotated_local_apl_unlocked(
+                        y_rot.data(), s_scale.data(),
+                        has_fp16() ? fp16_chunk.data() : nullptr,
+                        ids ? (ids + off) : nullptr, cur, n_threads
+                    );
+                }
+            } else {
+                // Global-APL or Non-APL IVF mode
+                if (use_apl() && mu_pole.empty()) {
+                    compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
+                }
+                const int32_t kChunk = 16384;
+                for (int32_t off = 0; off < N; off += kChunk) {
+                    const int32_t cur = std::min<int32_t>(kChunk, N - off);
+                    std::vector<uint8_t> p4(static_cast<size_t>(cur) * half);
+                    std::vector<uint16_t> a4(static_cast<size_t>(cur));
+                    std::vector<uint16_t> b4(use_apl() ? static_cast<size_t>(cur) : 0);
+                    std::vector<uint8_t> p1(has_1bit() ? static_cast<size_t>(cur) * nb1 : 0);
+                    std::vector<uint16_t> a1(has_1bit() ? static_cast<size_t>(cur) : 0);
+                    std::vector<uint8_t> ce8(has_e8() ? static_cast<size_t>(cur) * nb1 : 0);
+                    std::vector<uint16_t> ae8(has_e8() ? static_cast<size_t>(cur) : 0);
+                    std::vector<uint16_t> fp16(has_fp16() ? static_cast<size_t>(cur) * edim : 0);
+                    std::vector<float> y_rot(static_cast<size_t>(cur) * edim, 0.0f);
+
+                    const bool apl_active = use_apl() && !mu_pole.empty();
+                    encode_global_batch_cpp(
+                        X_raw + static_cast<size_t>(off) * rdim, cur, plan, metric, eff_mips_scale,
+                        apl_active, apl_active ? mu_pole.data() : nullptr, nullptr,
+                        has_1bit(), has_e8(), has_fp16(), n_threads,
+                        p4.data(), a4.data(),
+                        use_apl()  ? b4.data()   : nullptr,
+                        has_1bit() ? p1.data()   : nullptr,
+                        has_1bit() ? a1.data()   : nullptr,
+                        has_e8()   ? ce8.data()  : nullptr,
+                        has_e8()   ? ae8.data()  : nullptr,
+                        has_fp16() ? fp16.data() : nullptr
+                    );
+
+                    // Compute rotated routing vectors
+                    const int32_t T = (n_threads <= 1 || cur < 256) ? 1 : std::min<int32_t>(std::min<int32_t>(n_threads, 16), cur);
+                    ThreadPool::instance().parallel_for(T, [&](int32_t t) {
+                        const int32_t i0 = static_cast<int32_t>((static_cast<int64_t>(cur) * t) / T);
+                        const int32_t i1 = static_cast<int32_t>((static_cast<int64_t>(cur) * (t + 1)) / T);
+                        std::vector<float> xu(static_cast<size_t>(edim), 0.0f);
+                        std::vector<float> scratch(static_cast<size_t>(edim), 0.0f);
+                        for (int32_t i = i0; i < i1; ++i) {
+                            const float* src = X_raw + static_cast<size_t>(off + i) * rdim;
+                            double n2 = 0.0;
+                            for (int32_t j = 0; j < rdim; ++j) {
+                                float v = std::isfinite(src[j]) ? src[j] : 0.0f;
+                                xu[static_cast<size_t>(j)] = v;
+                                n2 += static_cast<double>(v) * v;
+                            }
+                            if (edim > rdim) std::memset(xu.data() + rdim, 0, static_cast<size_t>(edim - rdim) * sizeof(float));
+                            if (n2 > 1e-24) {
+                                float inv_n = static_cast<float>(1.0 / std::sqrt(n2));
+                                for (int32_t j = 0; j < rdim; ++j) xu[static_cast<size_t>(j)] *= inv_n;
+                                if (use_apl() && !mu_pole.empty()) {
+                                    double b_exact = 0.0;
+                                    for (int32_t j = 0; j < rdim; ++j) {
+                                        b_exact += static_cast<double>(xu[static_cast<size_t>(j)]) * static_cast<double>(mu_pole[static_cast<size_t>(j)]);
+                                    }
+                                    const float bf = static_cast<float>(std::max(-1.0, std::min(1.0, b_exact)));
+                                    double u2 = 0.0;
+                                    for (int32_t j = 0; j < edim; ++j) {
+                                        xu[static_cast<size_t>(j)] -= bf * mu_pole[static_cast<size_t>(j)];
+                                        u2 += static_cast<double>(xu[static_cast<size_t>(j)]) * xu[static_cast<size_t>(j)];
+                                    }
+                                    if (u2 > 1e-24) {
+                                        float inv_u = static_cast<float>(1.0 / std::sqrt(u2));
+                                        for (int32_t j = 0; j < edim; ++j) xu[static_cast<size_t>(j)] *= inv_u;
+                                    } else {
+                                        std::fill(xu.begin(), xu.end(), 0.0f);
+                                    }
+                                }
+                                plan.transform_padded_with_scratch(xu.data(), y_rot.data() + static_cast<size_t>(i) * edim, scratch.data());
                             }
                         }
-                        plan.transform_padded_with_scratch(xu.data(), y_rot.data() + static_cast<size_t>(i) * edim, scratch.data());
-                    }
-                }
-            });
+                    });
 
-            append_prerotated_global_unlocked(
-                y_rot.data(), p4.data(), a4.data(),
-                use_apl()  ? b4.data()   : nullptr,
-                has_1bit() ? p1.data()   : nullptr,
-                has_1bit() ? a1.data()   : nullptr,
-                has_e8()   ? ce8.data()  : nullptr,
-                has_e8()   ? ae8.data()  : nullptr,
-                has_fp16() ? fp16.data() : nullptr,
-                ids ? (ids + off) : nullptr, cur, n_threads
-            );
+                    append_prerotated_global_unlocked(
+                        y_rot.data(), p4.data(), a4.data(),
+                        use_apl()  ? b4.data()   : nullptr,
+                        has_1bit() ? p1.data()   : nullptr,
+                        has_1bit() ? a1.data()   : nullptr,
+                        has_e8()   ? ce8.data()  : nullptr,
+                        has_e8()   ? ae8.data()  : nullptr,
+                        has_fp16() ? fp16.data() : nullptr,
+                        ids ? (ids + off) : nullptr, cur, n_threads
+                    );
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            rollback_trained();
+            return Status::kErrOutOfMem;
+        } catch (...) {
+            rollback_trained();
+            throw;
         }
+
+        // All allocations & appends succeeded; commit deferred MIPS rescale on pre-existing entries noexcept!
+        if (do_mips_rescale && old_n > 0) {
+            for (size_t c = 0; c < lists.size(); ++c) {
+                auto& L = lists[c];
+                const size_t sz = old_list_sz[c];
+                if (sz > 0) {
+                    if (L.alpha4.size() >= sz)   rescale_fp16_buffer(L.alpha4.data(), sz, mips_ratio);
+                    if (L.beta_apl.size() >= sz) rescale_fp16_buffer(L.beta_apl.data(), sz, mips_ratio);
+                    if (L.alpha1.size() >= sz)   rescale_fp16_buffer(L.alpha1.data(), sz, mips_ratio);
+                }
+            }
+            if (has_e8() && e8_alpha.size() >= old_n) rescale_fp16_buffer(e8_alpha.mutable_data(), old_n, mips_ratio);
+            if (has_fp16() && fp16_all.size() >= old_n * static_cast<size_t>(edim)) {
+                rescale_fp16_buffer(fp16_all.mutable_data(), old_n * static_cast<size_t>(edim), mips_ratio);
+            }
+        }
+        mips_norm_scale = eff_mips_scale;
+        mips_max_norm_  = eff_mips_max;
         return Status::kOk;
     }
 
@@ -1719,11 +1876,7 @@ private:
                     std::memcpy(Q_pad.data() + static_cast<size_t>(q) * D, qs.q_pad.data(), static_cast<size_t>(D) * sizeof(float));
                 }
                 compute_top_probes_unlocked(qs.q_rot.data(), probe_eff, c_scores);
-                std::memcpy(
-                    Q_probes.data() + static_cast<size_t>(q) * probe_eff,
-                    c_scores.data(),
-                    static_cast<size_t>(probe_eff) * sizeof(ScoreIdx)
-                );
+                std::copy_n(c_scores.begin(), probe_eff, Q_probes.begin() + static_cast<size_t>(q) * probe_eff);
             }
         });
 
@@ -1949,8 +2102,56 @@ private:
         return open_svdb3(path, as_mmap, verify_crc);
     }
 
+    void swap_state_unlocked(IvfIndex& other) noexcept {
+        using std::swap;
+        swap(plan, other.plan);
+        swap(metric, other.metric);
+        swap(flags, other.flags);
+        swap(nlist, other.nlist);
+        swap(kmeans_iters, other.kmeans_iters);
+        swap(auto_train_threshold, other.auto_train_threshold);
+        swap(mips_norm_scale, other.mips_norm_scale);
+        swap(ntotal, other.ntotal);
+        swap(is_readonly_view, other.is_readonly_view);
+        swap(mu_pole, other.mu_pole);
+        swap(centroids_rot, other.centroids_rot);
+        swap(e8_codes, other.e8_codes);
+        swap(e8_alpha, other.e8_alpha);
+        swap(fp16_all, other.fp16_all);
+        swap(ext_ids, other.ext_ids);
+        swap(deleted_bits, other.deleted_bits);
+        swap(is_csr_flat, other.is_csr_flat);
+        swap(csr_offsets, other.csr_offsets);
+        swap(csr_ids, other.csr_ids);
+        swap(csr_packed4, other.csr_packed4);
+        swap(csr_alpha4, other.csr_alpha4);
+        swap(csr_beta_apl, other.csr_beta_apl);
+        swap(csr_packed1, other.csr_packed1);
+        swap(csr_alpha1, other.csr_alpha1);
+        swap(lists, other.lists);
+        swap(mmap_owner, other.mmap_owner);
+        const bool my_st = has_staging_.load(std::memory_order_relaxed);
+        const bool ot_st = other.has_staging_.load(std::memory_order_relaxed);
+        has_staging_.store(ot_st, std::memory_order_release);
+        other.has_staging_.store(my_st, std::memory_order_release);
+        swap(staging_count_, other.staging_count_);
+        swap(mips_max_norm_, other.mips_max_norm_);
+        swap(staging_raw_, other.staging_raw_);
+        swap(staging_ids_, other.staging_ids_);
+    }
+
     Status open_svdb3(const char* path, bool as_mmap, bool verify_crc) {
+        // Hold WriteLock across the entire load+swap so concurrent add/train/flush/remove
+        // operations remain strictly linearizable (zero lost writes) with strong error safety.
         WriteLock lk(rw_mtx_);
+        IvfIndex tmp;
+        Status st = tmp.open_svdb3_fresh(path, as_mmap, verify_crc);
+        if (st != Status::kOk) return st;
+        swap_state_unlocked(tmp);
+        return Status::kOk;
+    }
+
+    Status open_svdb3_fresh(const char* path, bool as_mmap, bool verify_crc) {
         Svdb3Reader rdr;
         Status st = rdr.open(path, "SVDB3IVF", verify_crc);
         if (st != Status::kOk) return st;
@@ -2073,9 +2274,17 @@ private:
         return Status::kOk;
     }
 
-    // Seamless backward-compatible loader for legacy `SVDBIVF2` files (with `[P0-2]` OOM guard!)
+    // Seamless backward-compatible loader for legacy `SVDBIVF2` files (linearizable & transactional!)
     Status load_legacy_v2(const char* path) {
         WriteLock lk(rw_mtx_);
+        IvfIndex tmp;
+        Status st = tmp.load_legacy_v2_fresh(path);
+        if (st != Status::kOk) return st;
+        swap_state_unlocked(tmp);
+        return Status::kOk;
+    }
+
+    Status load_legacy_v2_fresh(const char* path) {
         std::FILE* fp = std::fopen(path, "rb");
         if (!fp) return Status::kErrIo;
         const int64_t fsz = file_size_64(fp);

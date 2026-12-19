@@ -7,7 +7,7 @@ Pure-CPU zero-dependency C++17 client integrating **DOT Spherical VecDB** into [
 Clone and build the native C++17 shared library (ARM64 NEON, x86_64 AVX2, or portable C++17):
 
 ```bash
-git clone --branch v2.3.0 https://github.com/Nondual-Observer/dot-spherical-vecdb.git /opt/dot-spherical-vecdb
+git clone --branch v2.4.0 https://github.com/Nondual-Observer/dot-spherical-vecdb.git /opt/dot-spherical-vecdb
 cd /opt/dot-spherical-vecdb && make
 export PYTHONPATH="/opt/dot-spherical-vecdb:${PYTHONPATH}"
 ```
@@ -22,7 +22,7 @@ vectordbbench dotsphericalvecdb \
   --ef-search 128 \
   --e8-residual \
   --rerank-k 128 \
-  --task-label dot_v230 \
+  --task-label dot_v240 \
   --db-label hnsw_paley4_e8
 ```
 

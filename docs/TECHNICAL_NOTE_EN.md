@@ -1,9 +1,9 @@
-# DOT Spherical VecDB v2.3.0 Technical Note: Paley Type-II Codec, SIMD Kernels, and SVDB3 Storage
+# DOT Spherical VecDB v2.4.0 Technical Note: Paley Type-II Codec, Runtime SIMD Dispatch, and SVDB3 Storage
 
 **Author:** Igor M. Zhuk ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388))  
-**Document:** Technical Specification for DOT Spherical VecDB v2.3.0 · **Русская версия:** [TECHNICAL_NOTE_RU.md](TECHNICAL_NOTE_RU.md) · **Release Article:** [ARTICLE_EN.md](../article/ARTICLE_EN.md)  
-**Preprint:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
-**Theoretical Foundation (DOT):** *Distinction-Observable Theory* ([Part I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
+**Document:** Technical Specification for DOT Spherical VecDB v2.4.0 · **Русская версия:** [TECHNICAL_NOTE_RU.md](TECHNICAL_NOTE_RU.md) · **Release Article:** [ARTICLE_EN.md](../article/ARTICLE_EN.md)  
+**Preprint:** [Hexagon 2612.00749v1](https://hexagonmath.org/2612.00749v1) · [Zenodo: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495))  
+**Theoretical Foundation (DOT):** *Distinction-Observable Theory* ([Part I: 2612.00140v1](https://hexagonmath.org/2612.00140v1) · [Part II: 2612.00141v1](https://hexagonmath.org/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643))  
 **Patent Application (FIPS, RU):** No. 2026138011 (priority date December 6, 2026).
 
 ---
@@ -12,23 +12,25 @@
 
 Training-free 4-bit compression of dense embeddings faces two obstacles: coordinate outliers break direct scalar quantization (SQ4), while equalizing outliers via dyadic Fast Walsh-Hadamard Transforms (FWHT) forces power-of-two widths, wasting 33 – 60% RAM on standard embedding sizes such as 768, 1536, 2560, 3072, and 5120.
 
-DOT Spherical VecDB v2.3.0 replaces dyadic padding with non-power-of-two Paley Type-II factorization and computes inner products directly over packed 4-bit nibbles inside a single 128-bit CPU register. The zero-dependency modular C++17 core (`include/dot_sph/` + `src/c_api.cpp`) exports a stable 73-symbol hidden-visibility C99 ABI (`include/dot_sph/c_api.h`) over three index tiers:
+DOT Spherical VecDB v2.4.0 replaces dyadic padding with non-power-of-two Paley Type-II factorization and computes inner products directly over packed 4-bit nibbles inside a single 128-bit CPU register. The zero-dependency modular C++17 core (`include/dot_sph/` and `src/`) compiles main translation units for baseline ISA while dispatching isolated SIMD units at runtime via CPUID, HWCAP, and `sysctlbyname`, exporting a stable 74-symbol hidden-visibility C99 ABI (`include/dot_sph/c_api.h`) over three index tiers:
 
-- `FlatIndex` (`include/dot_sph/flat_index.hpp`): exact 4-bit scan, calibrated 1-bit sign scan, and optional 1-bit-to-4-bit cascade with $E_8$-240 or FP16 reranking.
-- `IvfIndex` (`include/dot_sph/ivf_index.hpp`): multi-probe spherical inverted file with Local-APL cluster poles, list-major CSR layout, and grouped `2v×4q` SIMD scoring.
-- `HnswIndex` (`include/dot_sph/hnsw_index.hpp`): multi-layer compressed-domain proximity graph built and searched directly over packed 4-bit codes with zero FP32 vectors in memory and guaranteed layer-0 spanning-tree reachability across persistence (`kSecPinned0`).
+- `FlatIndex` (`include/dot_sph/flat_index.hpp`): exact 4-bit scan, calibrated 1-bit sign scan, optional 1-bit-to-4-bit cascade with $E_8$-240 or FP16 reranking, and atomic `ReadLock` snapshot copies (`dot_sph_flat_copy_raw_buffers`) for concurrent safety.
+- `IvfIndex` (`include/dot_sph/ivf_index.hpp`): multi-probe spherical inverted file with Local-APL cluster poles, list-major CSR layout, grouped `2v×4q` SIMD scoring, and OOM-safe staging flush and rollback.
+- `HnswIndex` (`include/dot_sph/hnsw_index.hpp`): multi-layer compressed-domain proximity graph built and searched directly over packed 4-bit codes with zero FP32 vectors in memory, transactional OOM rollback on insertion, and guaranteed layer-0 spanning-tree reachability across persistence (`kSecPinned0`).
 
 ---
 
 ## 2. Non-Power-of-Two Paley Type-II Orthogonal Operators
 
-For any dimension $D = m \cdot 2^k$, where $m = 2(q + 1)$ and $q \equiv 1 \pmod 4$ is an odd prime power, there exists a symmetric self-inverse Paley Type-II Hadamard matrix $H_m \in \{-1, +1\}^{m \times m}$ [Paley, 1933] satisfying $H_m^\top = H_m$ and $H_m^2 = m I_m$.
+For any dimension $D = m \cdot 2^k$, where $m = 2(q + 1)$ and $q \equiv 1 \pmod 4$ is an odd prime power, there exists a symmetric self-inverse Paley Type-II Hadamard matrix $H_m \in \{-1, +1\}^{m \times m}$ [Paley, 1933] satisfying $H_m^\top = H_m$ and $H_m^2 = m I_m$. Let $P_D = (H_m \otimes H_{2^k}) / \sqrt{D}$ denote the normalized block operator ($P_D^\top = P_D$, $P_D^2 = I_D$).
 
-The full orthogonal operator in $\mathbb{R}^D$ combines $H_m \otimes H_{2^k}$ with fixed diagonal Rademacher signs $D_s = \operatorname{diag}(s)$, $s \in \{-1, +1\}^D$:
+The executable orthogonal operator in $\mathbb{R}^D$ multiplies the input by fixed SplitMix64 diagonal Rademacher signs $D_s = \operatorname{diag}(s)$, $s \in \{-1, +1\}^D$, before applying the Paley-Hadamard block transform (and a two-stage orthogonal seam butterfly $S_{\text{seam}}$ for two-block decompositions $D = d_1 + d_2$):
 
-$$Q_D = D_s \left(\frac{H_m \otimes H_{2^k}}{\sqrt{D}}\right) D_s, \qquad Q_D^\top Q_D = I_D, \qquad \langle Q_D q, Q_D x \rangle = \langle q, x \rangle.$$
+$$Q_D^{\text{(1-block)}} = P_D D_s, \qquad Q_D^{\text{(2-block)}} = S_{\text{seam}} (P_{d_1} \oplus P_{d_2}) D_s,$$
 
-Both [`include/dot_sph/paley.hpp`](../include/dot_sph/paley.hpp) and [`paley_core.py`](../paley_core.py) implement 15 Paley-II cores (including $H_{12}$ over $\mathbb{F}_5$, $H_{20}$ over $\mathbb{F}_9$, and $H_{52}$ over $\mathbb{F}_{25}$) plus a two-block orthogonal seam butterfly covering all 256 multiples of 32 from 32 to 8192 with 0% padding (and power-of-two fallback up to $D_{\max} = 65536$). On real OpenAI 1536d embeddings, one $Q_{1536}$ rotation drops mean kurtosis from 259.2 to 2.65 (ideal sphere = 3.0) with zero training.
+with exact orthogonal inverse $Q_D^\top = D_s P_D^\top$ (single block) or $Q_D^\top = D_s (P_{d_1} \oplus P_{d_2}) S_{\text{seam}}^\top$ (two blocks), satisfying $Q_D^\top Q_D = I_D$ and $\langle Q_D q, Q_D x \rangle = \langle q, x \rangle$. When `use_sign_flip=False` ($D_s = I_D$) on a single block, $Q_D = P_D$ is strictly symmetric and self-inverse ($Q_D^2 = I_D$).
+
+Both [`include/dot_sph/paley.hpp`](../include/dot_sph/paley.hpp) and [`paley_core.py`](../paley_core.py) share the exact same SplitMix64 sign sequence and implement 15 Paley-II cores (including $H_{12}$ over $\mathbb{F}_5$, $H_{20}$ over $\mathbb{F}_9$, and $H_{52}$ over $\mathbb{F}_{25}$) plus the two-block orthogonal seam butterfly covering all 256 multiples of 32 from 32 to 8192 with 0% padding (and power-of-two fallback up to $D_{\max} = 65536$). On real OpenAI 1536d embeddings, one $Q_{1536}$ rotation drops mean kurtosis from 259.2 to 2.65 (ideal sphere = 3.0) with zero training.
 
 ---
 
@@ -40,25 +42,28 @@ Each vector stores $D/2$ bytes of packed 4-bit nibbles plus 2-byte least-squares
 
 $$M_{\text{bytes}} = N \cdot \left(\frac{D}{2} + 2 + 2 \cdot \mathbb{I}_{\text{APL}}\right).$$
 
-Key numerical properties verified in v2.3.0:
+Key numerical properties verified in v2.4.0:
 - **Zero-drift streaming ingestion:** incremental insertion (50K + 49K) produces bitwise-identical codes and scales compared to a one-shot 99K build (0.00% R@10 drift at 704,766 vec/s).
 - **Full-corpus zero-byte MIPS:** for unnormalized corpora, `compute_mips_norm_scale` scans all $N$ vectors and sets global scale $s_{\text{norm}} = R_{\max} / 64$, folding $\|x_i\|_2 / s_{\text{norm}}$ directly into $\alpha_i$ with 0 extra bytes per vector and preventing binary16 overflow/underflow across extreme norm ranges ($10^{-5}$ to $10^{6}$).
 - **Calibrated 1-bit Sheppard estimator:** transverse 1-bit scores map normalized Hamming agreement $t = 1-2d_H/D \in [-1, 1]$ through a strictly monotone odd 5th-order polynomial approximation $P_5(t) \approx \frac{2}{\pi} \arcsin(t)$ ($\sup |P_5-\frac{2}{\pi}\arcsin| = 5.44 \times 10^{-4}$), paired with query amplitude normalization so transverse 1-bit terms remain calibrated against longitudinal cone projections $\beta_q \beta_i$.
+- **Strict input validation:** both the C99 ABI and Python SDK reject NaN / Inf inputs (`DOT_SPH_ERR_INVALID_ARG` / `ValueError`), non-integer or out-of-range external IDs, and mis-sized packed `uint64` bitsets. Duplicate external IDs are allowed (deletions tombstone all matching entries).
+- **Determinism and multiprocessing:** HNSW construction is deterministic with `n_threads=1`; parallel multi-thread builds use dynamic scheduling and may produce slightly different graph topologies. For Python multiprocessing, prefer `spawn` or `forkserver` over POSIX fork during active index operations.
 
 ---
 
-## 4. Single-Register SIMD, List-Major IVF, and SVDB3 Persistence
+## 4. Runtime SIMD Dispatch, List-Major IVF, and SVDB3 Persistence
 
-In [`include/dot_sph/simd_kernels.hpp`](../include/dot_sph/simd_kernels.hpp), the 16 Lloyd-Max centroids reside as signed `int8` values (`kLloyd4LutI8 = [-126, -95, ..., +126]`) inside one 128-bit SIMD register:
-- **ARM64 NEON (`arm64_neon_sdot`):** `vqtbl1q_s8` lookup + `vdotq_s32` accumulation (ARMv8.2 SDOT).
-- **x86_64 AVX2 (`x86_64_avx2_pshufb`):** `_mm256_shuffle_epi8` + `_mm256_maddubs_epi16` (max pair sum $2 \times 126 \times 127 = 32{,}004 < 32{,}767$, overflow-free) + hardware F16C/POPCNT.
-- **Portable C++17 (`portable_cpp17`):** bit-exact integer reference path (0 ULP divergence vs. NEON and AVX2).
+In [`include/dot_sph/simd_kernels.hpp`](../include/dot_sph/simd_kernels.hpp) and [`src/simd_dispatch.cpp`](../src/simd_dispatch.cpp), the 16 Lloyd-Max centroids reside as signed `int8` values (`kLloyd4LutI8 = [-126, -95, ..., +126]`) inside one 128-bit SIMD register, dispatched at runtime so baseline binaries never emit illegal instructions on older CPUs:
+- **ARM64 NEON (`arm64_neon_sdot`):** `vqtbl1q_s8` lookup and `vdotq_s32` accumulation in isolated unit `src/simd_neon.cpp` (enabled only when runtime hardware detection confirms DotProd and FP16 support).
+- **x86_64 AVX2 (`x86_64_avx2_pshufb`):** `_mm256_shuffle_epi8` and `_mm256_maddubs_epi16` (max pair sum $2 \times 126 \times 127 = 32{,}004 < 32{,}767$, overflow-free) plus hardware F16C and POPCNT in isolated unit `src/simd_avx2.cpp` (enabled only after CPUID and XGETBV verification).
+- **Portable C++17 (`portable_cpp17`):** bit-exact integer reference path (0 ULP divergence vs. NEON and AVX2), selectable at runtime via `DOT_SPH_FORCE_PORTABLE=1` or at build time via `make portable` and CMake `SPH_PORTABLE=ON`.
 
-Three architectural additions in v2.3.0 govern throughput and persistence:
+Key engineering guarantees governing throughput, memory reporting, and persistence:
 - **List-major `2v×4q` IVF (`ivf_index.hpp`):** inverted lists store contiguous CSR payloads with per-cluster Local-APL centroids and execute grouped 2-vector by 4-query SIMD kernels (`dot_sph4_2v_4q`), lifting 99K/1M IVF QPS 2.1 – 3.3x over v2.2.
-- **Guaranteed HNSW Layer-0 connectivity (`hnsw_index.hpp`):** section `kSecPinned0 = 35` persists bidirectional spanning-tree pins across `save()` / `load()`, with a degree-balanced linear BFS pin reconstructor for legacy files.
-- **64-byte aligned `SVDB3` container (`io_mmap.hpp`):** atomic write-rename persistence with 64-bit addressing above 4 GB, 64 MB chunked streaming I/O, per-section CRC-32C validation, read-only lifetime-safe NumPy mmap views, and embedded rotation seed and sign-mode metadata (manifest-free reloads preserve exact seeds).
-- **`SVDB3` startup profile:** opening persisted IVF indices via `mmap` takes 0.49 – 0.81 ms at 99K and 9.75 – 17.32 ms at 1M (`verify_crc=False`), or 54.5 – 105.4 ms (99K) and 539.8 – 1,111.7 ms (1M) with full CRC-32C verification ([`bench_svdb3_mmap_v230.json`](../benchmarks/results/bench_svdb3_mmap_v230.json)).
+- **Guaranteed HNSW Layer-0 connectivity and OOM rollback (`hnsw_index.hpp`):** section `kSecPinned0 = 35` persists bidirectional spanning-tree pins across persistence, and transactional pre-mutation logging restores all modified neighbor lists and metadata cleanly if `std::bad_alloc` occurs mid-batch.
+- **Logical payload vs. process RSS:** `ram_bytes` (aliased as `payload_bytes`) reports logical active buffer payload size in bytes, excluding allocator overhead, vector capacity slack, and scratch buffers; [`benchmark_cli.py`](../benchmark_cli.py) reports both logical payload and OS process Peak RSS.
+- **64-byte aligned `SVDB3` container (`io_mmap.hpp`):** atomic write-rename persistence with 64-bit addressing above 4 GB, 64 MB chunked streaming I/O, 64-bit FNV-1a integrity checksum (detects accidental corruption and truncation; not a cryptographic MAC against untrusted tampering), read-only lifetime-safe NumPy mmap views, and embedded rotation seed and sign-mode metadata (manifest-free reloads preserve exact seeds).
+- **`SVDB3` startup profile:** opening persisted IVF indices via `mmap` takes 0.49 – 0.81 ms at 99K and 9.75 – 17.32 ms at 1M (`verify_crc=False`), or 54.5 – 105.4 ms (99K) and 539.8 – 1,111.7 ms (1M) with full FNV-1a verification ([`bench_svdb3_mmap_v230.json`](../benchmarks/results/bench_svdb3_mmap_v230.json)).
 
 ---
 
@@ -98,4 +103,4 @@ Measured on Apple M1 Max CPU (8 threads, ARM64 NEON SDOT, 0 MB swap, exact strea
 3. M. Douze et al. (2024). *The Faiss library*. [arXiv:2401.08281](https://arxiv.org/abs/2401.08281).
 4. J. Gao, C. Long (2024). *RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search*. SIGMOD 2024. [DOI: 10.1145/3654970](https://doi.org/10.1145/3654970) · [arXiv:2405.12497](https://arxiv.org/abs/2405.12497).
 5. J. Gao et al. (2024). *Practical and Asymptotically Optimal Quantization of High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor Search*. [arXiv:2409.09913](https://arxiv.org/abs/2409.09913).
-6. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases*. [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596).
+6. I. M. Zhuk (2026). *Dataset-Free Zero-Padding Orthogonal Spherical Quantization and Compressed-Domain Indices for Non-Power-of-Two Vector Databases*. [Hexagon 2612.00749v1](https://hexagonmath.org/2612.00749v1) · [Zenodo DOI: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596).

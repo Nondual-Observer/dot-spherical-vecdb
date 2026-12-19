@@ -27,7 +27,7 @@ float:
           fp16_rerank: [false]
           use_apl: [true]
         query_args:
-          ef_search: [64, 96, 128, 160, 240, 400, 600]
+          ef_search: [256, 320, 400, 600]
           rerank_k: [160, 256]
       fp16-rerank:
         args:
@@ -37,7 +37,7 @@ float:
           fp16_rerank: [true]
           use_apl: [true]
         query_args:
-          ef_search: [64, 96, 128, 192, 300]
+          ef_search: [300, 400, 600]
           rerank_k: [160, 300]
   - base_args: ['@metric']
     constructor: DotSphericalIVF

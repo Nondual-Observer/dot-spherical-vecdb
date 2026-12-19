@@ -1,10 +1,16 @@
 // include/dot_sph/io_mmap.hpp
 // =============================================================================
 // 64-Byte Aligned Binary Container (`SVDB3`) with:
-//   1. Strict pre-allocation header & section bounds validation (0 OOM/DoS risk!).
-//   2. End-to-end 64-bit FNV-1a checksum verification.
-//   3. Crash-safe durability: `fflush` + `fsync`/`_commit` + atomic `rename`.
+//   1. Pre-allocation header & section bounds validation against forged/malformed files
+//      (rejects bogus counts exceeding file size; genuine multi-GB files still require RAM on load).
+//   2. End-to-end 64-bit FNV-1a checksum (detects accidental corruption/truncation;
+//      not a cryptographic MAC against untrusted tampering).
+//   3. Symlink-safe atomic publication: O_CREAT|O_EXCL|O_NOFOLLOW on POSIX
+//      (CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT on Win32) + OS CSPRNG temp suffix
+//      + fflush + fsync/_commit + atomic rename + POSIX parent-directory fsync.
 //   4. Zero-copy Read-Only `mmap` View (`MmapRegion` + `DualStore<T>::bind_view`).
+//      NOTE: Backing file must not be truncated by an external process while mapped
+//      (external truncation of a mapped file triggers OS SIGBUS on POSIX).
 //
 // License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
 // No patent license is granted for commercial use.
@@ -14,6 +20,8 @@
 #include "core.hpp"
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -225,15 +233,86 @@ public:
             cur_off = align_up_64(cur_off + blen);
         }
 
+        auto next_random_u64 = [&](uint64_t pid_v, uint64_t seq_v) noexcept -> uint64_t {
+            uint64_t r = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+            ::arc4random_buf(&r, sizeof(r));
+            return r;
+#elif defined(__linux__)
+            int ufd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (ufd >= 0) {
+                const ssize_t nr = ::read(ufd, &r, sizeof(r));
+                ::close(ufd);
+                if (nr == static_cast<ssize_t>(sizeof(r))) return r;
+            }
+#endif
+            const uint64_t clk = static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            return splitmix64(
+                clk ^ (pid_v << 17) ^ (seq_v * 0x9E3779B97F4A7C15ULL) ^
+                reinterpret_cast<uintptr_t>(&r));
+        };
+
         static std::atomic<uint64_t> tmp_seq{0};
-        const uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
 #if defined(_WIN32)
         const uint64_t pid = static_cast<uint64_t>(::GetCurrentProcessId());
 #else
         const uint64_t pid = static_cast<uint64_t>(::getpid());
 #endif
-        const std::string tmp_path = std::string(final_path) + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
-        std::FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+        std::string tmp_path;
+        std::FILE* fp = nullptr;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+            const uint64_t entropy = next_random_u64(pid, seq);
+            char hex_buf[17];
+            std::snprintf(hex_buf, sizeof(hex_buf), "%016llx",
+                          static_cast<unsigned long long>(entropy));
+            std::string cand = std::string(final_path) + ".tmp." + std::to_string(pid) + "." + hex_buf;
+#if defined(_WIN32)
+            // FILE_FLAG_OPEN_REPARSE_POINT + CREATE_NEW prevents following dangling symlinks/junctions.
+            HANDLE hFile = ::CreateFileA(
+                cand.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED) {
+                    continue;
+                }
+                return Status::kErrIo;
+            }
+            int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(hFile), 0);
+            if (fd < 0) {
+                ::CloseHandle(hFile);
+                ::DeleteFileA(cand.c_str());
+                return Status::kErrIo;
+            }
+            fp = ::_fdopen(fd, "wb");
+            if (!fp) {
+                ::_close(fd);
+                ::DeleteFileA(cand.c_str());
+                return Status::kErrIo;
+            }
+#else
+            int open_flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+  #if defined(O_CLOEXEC)
+            open_flags |= O_CLOEXEC;
+  #endif
+            int fd = ::open(cand.c_str(), open_flags, 0600);
+            if (fd < 0) {
+                // Retry on both existing file (EEXIST) and pre-planted symlink collision (ELOOP).
+                if (errno == EEXIST || errno == ELOOP) continue;
+                return Status::kErrIo;
+            }
+            fp = ::fdopen(fd, "wb");
+            if (!fp) {
+                ::close(fd);
+                ::unlink(cand.c_str());
+                return Status::kErrIo;
+            }
+#endif
+            tmp_path = std::move(cand);
+            break;
+        }
         if (!fp) return Status::kErrIo;
 
         uint64_t hash = kFnv1aOffsetBasis;
@@ -299,6 +378,47 @@ public:
         if (std::rename(tmp_path.c_str(), final_path) != 0) {
             std::remove(tmp_path.c_str());
             return Status::kErrIo;
+        }
+        // Durable directory entry commit: fsync parent directory after atomic rename.
+        // Note: rename has already published the file; returning kErrIo on genuine EIO/ENOSPC
+        // reports that directory metadata durability could not be confirmed.
+        {
+            std::string pstr(final_path);
+            const size_t slash = pstr.find_last_of('/');
+            const std::string dir = (slash == std::string::npos) ? std::string(".")
+                                  : (slash == 0 ? std::string("/") : pstr.substr(0, slash));
+            int dflags = O_RDONLY;
+  #if defined(O_DIRECTORY)
+            dflags |= O_DIRECTORY;
+  #endif
+  #if defined(O_CLOEXEC)
+            dflags |= O_CLOEXEC;
+  #endif
+            int dfd = ::open(dir.c_str(), dflags);
+            if (dfd >= 0) {
+                const int rc = ::fsync(dfd);
+                const int derr = errno;
+                ::close(dfd);
+                if (rc != 0 && derr != EINVAL && derr != EROFS && derr != EBADF
+  #if defined(EOPNOTSUPP)
+                    && derr != EOPNOTSUPP
+  #endif
+                ) {
+                    return Status::kErrIo;
+                }
+            } else {
+                const int oerr = errno;
+                if (oerr != EACCES && oerr != ENOENT && oerr != ENOTDIR
+  #if defined(ENOSYS)
+                    && oerr != ENOSYS
+  #endif
+  #if defined(EOPNOTSUPP)
+                    && oerr != EOPNOTSUPP
+  #endif
+                ) {
+                    return Status::kErrIo;
+                }
+            }
         }
 #endif
         return Status::kOk;

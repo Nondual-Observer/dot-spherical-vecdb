@@ -1,6 +1,6 @@
 // include/dot_sph/core.hpp
 // =============================================================================
-// DOT Spherical VecDB Engine (v2.3.1 / SVDB3 Architecture)
+// DOT Spherical VecDB Engine (v2.4.0 / SVDB3 Architecture)
 // Core types, status codes, IEEE-754 binary16, SplitMix64, DualStore (RAM/mmap),
 // deterministic Top-K priority queues, and selectivity-aware BitsetView.
 //
@@ -29,19 +29,22 @@
   #endif
 #endif
 
-#if !defined(SPH_FORCE_PORTABLE) && !defined(_MSC_VER) && (defined(__aarch64__) || defined(_M_ARM64))
-  #ifndef SPH_BACKEND_NEON
-    #define SPH_BACKEND_NEON 1
-  #endif
-  #include <arm_neon.h>
-#elif !defined(SPH_FORCE_PORTABLE) && defined(__AVX2__)
-  #ifndef SPH_BACKEND_AVX2
-    #define SPH_BACKEND_AVX2 1
-  #endif
-  #include <immintrin.h>
-#else
-  #ifndef SPH_BACKEND_PORTABLE
-    #define SPH_BACKEND_PORTABLE 1
+#if !defined(DOT_SPH_RUNTIME_DISPATCH)
+  #if !defined(SPH_FORCE_PORTABLE) && !defined(_MSC_VER) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      defined(__ARM_FEATURE_DOTPROD) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    #ifndef SPH_BACKEND_NEON
+      #define SPH_BACKEND_NEON 1
+    #endif
+    #include <arm_neon.h>
+  #elif !defined(SPH_FORCE_PORTABLE) && defined(__AVX2__)
+    #ifndef SPH_BACKEND_AVX2
+      #define SPH_BACKEND_AVX2 1
+    #endif
+    #include <immintrin.h>
+  #else
+    #ifndef SPH_BACKEND_PORTABLE
+      #define SPH_BACKEND_PORTABLE 1
+    #endif
   #endif
 #endif
 
@@ -53,8 +56,11 @@
 
 namespace dot_sph {
 
-inline constexpr const char* kEngineVersion = "2.3.1";
+inline constexpr const char* kEngineVersion = "2.4.0";
 
+#if defined(DOT_SPH_RUNTIME_DISPATCH)
+const char* active_backend_name() noexcept;
+#else
 inline const char* active_backend_name() noexcept {
 #if defined(SPH_BACKEND_NEON)
     return "arm64_neon_sdot";
@@ -64,6 +70,7 @@ inline const char* active_backend_name() noexcept {
     return "portable_cpp17";
 #endif
 }
+#endif
 
 enum class Status : int32_t {
     kOk            =  0,
@@ -141,9 +148,19 @@ public:
     }
 
     void resize(size_t n, const T& val = T{}) {
-        is_view_ = false;
-        view_ptr_ = nullptr;
-        view_len_ = 0;
+        if (is_view_) {
+            // Copy-on-write materialization so resize() on a mapped view never silently discards data.
+            const size_t copy_n = std::min<size_t>(view_len_, n);
+            std::vector<T> tmp(n, val);
+            if (copy_n > 0 && view_ptr_ != nullptr) {
+                std::memcpy(tmp.data(), view_ptr_, copy_n * sizeof(T));
+            }
+            owned_ = std::move(tmp);
+            view_ptr_ = nullptr;
+            view_len_ = 0;
+            is_view_ = false;
+            return;
+        }
         owned_.resize(n, val);
     }
 
@@ -156,7 +173,7 @@ private:
 
 // Exact IEEE-754 binary16 <-> float32 conversions
 inline float fp16_bits_to_f32(uint16_t h) noexcept {
-#if defined(SPH_BACKEND_NEON)
+#if defined(SPH_BACKEND_NEON) && defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC)
     __fp16 f;
     std::memcpy(&f, &h, sizeof(f));
     return static_cast<float>(f);
@@ -188,7 +205,7 @@ inline float fp16_bits_to_f32(uint16_t h) noexcept {
 }
 
 inline uint16_t f32_to_fp16_bits(float f) noexcept {
-#if defined(SPH_BACKEND_NEON)
+#if defined(SPH_BACKEND_NEON) && defined(__ARM_FEATURE_FP16_SCALAR_ARITHMETIC)
     __fp16 h = static_cast<__fp16>(f);
     uint16_t out;
     std::memcpy(&out, &h, sizeof(out));
@@ -247,24 +264,19 @@ inline bool all_finite_f32(const float* p, size_t n) noexcept {
 }
 
 // Bit manipulation & stateless SplitMix64 PRNG
+// Portable SWAR popcount ensures baseline ISA compatibility (zero SIGILL on x86_64 without POPCNT).
 inline int32_t popcount_u8(uint8_t x) noexcept {
-#if defined(_MSC_VER) && !defined(__clang__)
-    return static_cast<int32_t>(__popcnt16(static_cast<uint16_t>(x)));
-#else
-    return __builtin_popcount(static_cast<unsigned int>(x));
-#endif
+    uint32_t v = static_cast<uint32_t>(x);
+    v = v - ((v >> 1) & 0x55u);
+    v = (v & 0x33u) + ((v >> 2) & 0x33u);
+    return static_cast<int32_t>((v + (v >> 4)) & 0x0Fu);
 }
 
 inline int32_t popcount_u64(uint64_t x) noexcept {
-#if defined(_MSC_VER) && !defined(__clang__)
-  #if defined(_M_X64) || defined(_M_ARM64)
-    return static_cast<int32_t>(__popcnt64(x));
-  #else
-    return static_cast<int32_t>(__popcnt(static_cast<uint32_t>(x)) + __popcnt(static_cast<uint32_t>(x >> 32)));
-  #endif
-#else
-    return __builtin_popcountll(x);
-#endif
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return static_cast<int32_t>((x * 0x0101010101010101ULL) >> 56);
 }
 
 inline int32_t ctz_u64(uint64_t x) noexcept {

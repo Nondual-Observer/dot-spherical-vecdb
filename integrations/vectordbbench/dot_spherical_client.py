@@ -166,8 +166,12 @@ class DotSphericalVecDB(VectorDB):
         self._dirty: bool = False
 
         if drop_old and self.db_path.exists():
-            for f in self.db_path.glob("*"):
-                if f.is_file():
+            _artifact_names = {"manifest.json", "metadata.json", "ext_ids.npy"}
+            _artifact_exts = {".svdbflt", ".svdbivf", ".svdbhnsw", ".svdb3"}
+            for f in self.db_path.iterdir():
+                if not f.is_file():
+                    continue
+                if f.name in _artifact_names or f.suffix in _artifact_exts or f.name.startswith("dot_spherical"):
                     f.unlink()
 
     @property
@@ -366,6 +370,8 @@ class DotSphericalVecDB(VectorDB):
             msg = "search_embeddings() called outside init() context"
             raise RuntimeError(msg)
         Q = np.asarray(queries, dtype=np.float32)
+        if Q.size == 0 and (Q.ndim == 1 or (Q.ndim == 2 and Q.shape[1] == self.dim)):
+            return []
         if Q.ndim == 1:
             Q = Q[None, :]
         if Q.ndim != 2 or Q.shape[1] != self.dim:

@@ -19,6 +19,7 @@ try:
         run,
     )
     from .. import DB  # type: ignore
+    from ..api import IndexType  # type: ignore
     from .config import DotSphericalConfig, DotSphericalIndexConfig, _default_vdbb_dir
 
     _HAS_UPSTREAM_CLI = True
@@ -97,11 +98,20 @@ if _HAS_UPSTREAM_CLI:
     def DotSphericalVecDB(**parameters: Unpack[DotSphericalVecDBTypedDict]) -> None:
         """Run VectorDBBench with DOT Spherical VecDB (zero-padding Paley-II 4-bit engine)."""
         db_cfg = DotSphericalConfig(
+            db_label=parameters["db_label"],
             db_path=parameters["db_path"],
             num_threads=parameters["num_threads"],
         )
+        mode_l = parameters["mode"].lower()
+        if mode_l == "ivf":
+            idx_type = IndexType.IVF_RABITQ
+        elif parameters["e8_residual"]:
+            idx_type = IndexType.HNSW_SQ
+        else:
+            idx_type = IndexType.HNSW
         case_cfg = DotSphericalIndexConfig(
-            mode=parameters["mode"].lower(),
+            index=idx_type,
+            mode=mode_l,
             M=parameters["M"],
             ef_construction=parameters["ef_construction"],
             ef_search=parameters["ef_search"],

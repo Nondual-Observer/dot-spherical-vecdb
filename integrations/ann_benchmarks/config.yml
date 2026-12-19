@@ -15,7 +15,7 @@ float:
           arg_groups:
             - {mode: "hnsw", M: 16, ef_construction: 160, e8_residual: true, rerank_k: 80}
           args: {}
-          query_args: [[32, 64, 96, 128, 192, 256], [80, 160]]
+          query_args: [[160, 192, 256, 384], [80, 160]]
         ivf-5bit-e8:
           arg_groups:
             - {mode: "ivf", nlist: 512, e8_residual: true, rerank_k: 80}
@@ -33,4 +33,4 @@ float:
           arg_groups:
             - {mode: "hnsw", M: 16, ef_construction: 160, e8_residual: true, rerank_k: 80}
           args: {}
-          query_args: [[32, 64, 96, 128, 192, 256], [80, 160]]
+          query_args: [[160, 192, 256, 384], [80, 160]]

@@ -116,7 +116,9 @@ public:
     bool has_custom_ext_ids_safe() const noexcept { ReadLock lk(rw_mtx_); return !ext_ids.empty(); }
     bool is_readonly_safe() const noexcept { ReadLock lk(rw_mtx_); return is_readonly_view; }
 
-    void get_raw_buffers_safe(
+    // Zero-copy buffer pointers: strictly restricted to immutable read-only `mmap` views.
+    // On mutable RAM indices, returns `Status::kErrInvalidArg` so callers use `copy_raw_buffers_safe()`.
+    Status get_raw_buffers_safe(
         const uint8_t** out_packed4,
         const uint16_t** out_alpha4,
         const uint16_t** out_beta_apl,
@@ -124,11 +126,49 @@ public:
         const uint16_t** out_alpha1
     ) const noexcept {
         ReadLock lk(rw_mtx_);
+        if (!is_readonly_view) {
+            if (out_packed4)  *out_packed4  = nullptr;
+            if (out_alpha4)   *out_alpha4   = nullptr;
+            if (out_beta_apl) *out_beta_apl = nullptr;
+            if (out_packed1)  *out_packed1  = nullptr;
+            if (out_alpha1)   *out_alpha1   = nullptr;
+            return Status::kErrInvalidArg;
+        }
         if (out_packed4)  *out_packed4  = packed4.empty()  ? nullptr : packed4.data();
         if (out_alpha4)   *out_alpha4   = alpha4.empty()   ? nullptr : alpha4.data();
         if (out_beta_apl) *out_beta_apl = beta_apl.empty() ? nullptr : beta_apl.data();
         if (out_packed1)  *out_packed1  = packed1.empty()  ? nullptr : packed1.data();
         if (out_alpha1)   *out_alpha1   = alpha1.empty()   ? nullptr : alpha1.data();
+        return Status::kOk;
+    }
+
+    // Atomic ReadLock snapshot copy into caller-owned buffers (eliminates mutable raw-pointer UAF / TOCTOU).
+    Status copy_raw_buffers_safe(
+        uint8_t* out_packed4,
+        uint16_t* out_alpha4,
+        uint16_t* out_beta_apl,
+        uint8_t* out_packed1,
+        uint16_t* out_alpha1,
+        int32_t max_n,
+        int32_t* out_actual_n
+    ) const noexcept {
+        if (max_n < 0) return Status::kErrInvalidArg;
+        ReadLock lk(rw_mtx_);
+        const int32_t n = ntotal;
+        if (out_actual_n) *out_actual_n = n;
+        if (n == 0) return Status::kOk;
+        if (max_n < n) return Status::kErrInvalidArg;
+
+        const size_t nu   = static_cast<size_t>(n);
+        const size_t half = static_cast<size_t>(plan.eff_dim >> 1);
+        const size_t nb1  = static_cast<size_t>(plan.eff_dim >> 3);
+
+        if (out_packed4  && !packed4.empty())  std::memcpy(out_packed4,  packed4.data(),  nu * half * sizeof(uint8_t));
+        if (out_alpha4   && !alpha4.empty())   std::memcpy(out_alpha4,   alpha4.data(),   nu * sizeof(uint16_t));
+        if (out_beta_apl && !beta_apl.empty()) std::memcpy(out_beta_apl, beta_apl.data(), nu * sizeof(uint16_t));
+        if (out_packed1  && !packed1.empty())  std::memcpy(out_packed1,  packed1.data(),  nu * nb1  * sizeof(uint8_t));
+        if (out_alpha1   && !alpha1.empty())   std::memcpy(out_alpha1,   alpha1.data(),   nu * sizeof(uint16_t));
+        return Status::kOk;
     }
 
     Status add_raw(
@@ -150,13 +190,59 @@ public:
 
         const size_t old_n = static_cast<size_t>(ntotal);
         const size_t new_n = old_n + static_cast<size_t>(N);
-        const bool had_ext_ids = !ext_ids.empty();
+        const bool had_ext_ids  = !ext_ids.empty();
         const bool had_del_bits = !deleted_bits.empty();
+        const bool had_mu_pole  = !mu_pole.empty();
+        const float old_mips_scale = mips_norm_scale;
+        const float old_mips_max   = mips_max_norm_;
+
+        auto rollback_all = [&]() noexcept {
+            packed4.vec().resize(old_n * static_cast<size_t>(half));
+            alpha4.vec().resize(old_n);
+            if (use_apl()) beta_apl.vec().resize(old_n);
+            if (has_1bit()) {
+                packed1.vec().resize(old_n * static_cast<size_t>(nb1));
+                alpha1.vec().resize(old_n);
+            }
+            if (has_e8()) {
+                e8_codes.vec().resize(old_n * static_cast<size_t>(nb1));
+                e8_alpha.vec().resize(old_n);
+            }
+            if (has_fp16()) fp16_all.vec().resize(old_n * static_cast<size_t>(edim));
+            if (had_ext_ids) ext_ids.vec().resize(old_n); else ext_ids.clear();
+            if (had_del_bits) deleted_bits.vec().resize((old_n + 63u) >> 6); else deleted_bits.clear();
+            if (!had_mu_pole) mu_pole.clear();
+            mips_norm_scale = old_mips_scale;
+            mips_max_norm_  = old_mips_max;
+        };
+
+        bool do_mips_rescale = false;
+        float eff_mips_scale = (ntotal == 0) ? 1.0f : old_mips_scale;
+        float eff_mips_max   = (ntotal == 0) ? 0.0f : old_mips_max;
+        float mips_ratio     = 1.0f;
+
+        if (metric == Metric::kMips) {
+            const float bmax = compute_batch_max_norm(X_raw, N, rdim);
+            if (bmax > 0.0f) {
+                if (ntotal == 0 || eff_mips_max <= 0.0f) {
+                    eff_mips_max   = bmax;
+                    eff_mips_scale = bmax / 64.0f;
+                } else if (bmax > eff_mips_max * 4.0f) {
+                    const float new_scale = bmax / 64.0f;
+                    mips_ratio      = eff_mips_scale / new_scale;
+                    eff_mips_scale  = new_scale;
+                    eff_mips_max    = bmax;
+                    do_mips_rescale = true;
+                } else if (bmax > eff_mips_max) {
+                    eff_mips_max = bmax;
+                }
+            }
+        }
 
         try {
             packed4.vec().resize(new_n * static_cast<size_t>(half));
             alpha4.vec().resize(new_n);
-            if (use_apl())  beta_apl.vec().resize(new_n);
+            if (use_apl()) beta_apl.vec().resize(new_n);
             if (has_1bit()) {
                 packed1.vec().resize(new_n * static_cast<size_t>(nb1));
                 alpha1.vec().resize(new_n);
@@ -183,63 +269,43 @@ public:
             if (had_del_bits) {
                 deleted_bits.vec().resize((new_n + 63u) >> 6, 0ULL);
             }
-        } catch (const std::bad_alloc&) {
-            // Roll back all buffer sizes cleanly so OOM leaves existing index untouched
-            packed4.vec().resize(old_n * static_cast<size_t>(half));
-            alpha4.vec().resize(old_n);
-            if (use_apl()) beta_apl.vec().resize(old_n);
-            if (has_1bit()) { packed1.vec().resize(old_n * static_cast<size_t>(nb1)); alpha1.vec().resize(old_n); }
-            if (has_e8()) { e8_codes.vec().resize(old_n * static_cast<size_t>(nb1)); e8_alpha.vec().resize(old_n); }
-            if (has_fp16()) fp16_all.vec().resize(old_n * static_cast<size_t>(edim));
-            if (had_ext_ids) ext_ids.vec().resize(old_n); else ext_ids.clear();
-            if (had_del_bits) deleted_bits.vec().resize((old_n + 63u) >> 6);
-            return Status::kErrOutOfMem;
-        }
 
-        if (ntotal == 0) {
-            mips_norm_scale = 1.0f;
-            mips_max_norm_ = 0.0f;
-            if (use_apl() && mu_pole.empty()) {
+            if (ntotal == 0 && use_apl() && mu_pole.empty()) {
                 compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
             }
-        }
-        if (metric == Metric::kMips) {
-            const float bmax = compute_batch_max_norm(X_raw, N, rdim);
-            if (bmax > 0.0f) {
-                if (ntotal == 0 || mips_max_norm_ <= 0.0f) {
-                    mips_max_norm_ = bmax;
-                    mips_norm_scale = bmax / 64.0f;
-                } else if (bmax > mips_max_norm_ * 4.0f) {
-                    const float new_scale = bmax / 64.0f;
-                    const float ratio = mips_norm_scale / new_scale;
-                    rescale_fp16_buffer(alpha4.mutable_data(), old_n, ratio);
-                    if (use_apl())  rescale_fp16_buffer(beta_apl.mutable_data(), old_n, ratio);
-                    if (has_1bit()) rescale_fp16_buffer(alpha1.mutable_data(), old_n, ratio);
-                    if (has_e8())   rescale_fp16_buffer(e8_alpha.mutable_data(), old_n, ratio);
-                    if (has_fp16()) rescale_fp16_buffer(fp16_all.mutable_data(), old_n * static_cast<size_t>(edim), ratio);
-                    mips_norm_scale = new_scale;
-                    mips_max_norm_ = bmax;
-                } else if (bmax > mips_max_norm_) {
-                    mips_max_norm_ = bmax;
-                }
-            }
+
+            const bool apl_active = use_apl() && !mu_pole.empty();
+            encode_global_batch_cpp(
+                X_raw, N, plan, metric, eff_mips_scale,
+                apl_active, apl_active ? mu_pole.data() : nullptr, nullptr,
+                has_1bit(), has_e8(), has_fp16(), n_threads,
+                packed4.mutable_data() + old_n * static_cast<size_t>(half),
+                alpha4.mutable_data() + old_n,
+                use_apl()  ? (beta_apl.mutable_data() + old_n) : nullptr,
+                has_1bit() ? (packed1.mutable_data()  + old_n * static_cast<size_t>(nb1)) : nullptr,
+                has_1bit() ? (alpha1.mutable_data()   + old_n) : nullptr,
+                has_e8()   ? (e8_codes.mutable_data() + old_n * static_cast<size_t>(nb1)) : nullptr,
+                has_e8()   ? (e8_alpha.mutable_data() + old_n) : nullptr,
+                has_fp16() ? (fp16_all.mutable_data() + old_n * static_cast<size_t>(edim)) : nullptr
+            );
+        } catch (const std::bad_alloc&) {
+            rollback_all();
+            return Status::kErrOutOfMem;
+        } catch (...) {
+            rollback_all();
+            throw;
         }
 
-        const bool apl_active = use_apl() && !mu_pole.empty();
-        encode_global_batch_cpp(
-            X_raw, N, plan, metric, mips_norm_scale,
-            apl_active, apl_active ? mu_pole.data() : nullptr, nullptr,
-            has_1bit(), has_e8(), has_fp16(), n_threads,
-            packed4.mutable_data() + old_n * static_cast<size_t>(half),
-            alpha4.mutable_data() + old_n,
-            use_apl()  ? (beta_apl.mutable_data() + old_n) : nullptr,
-            has_1bit() ? (packed1.mutable_data()  + old_n * static_cast<size_t>(nb1)) : nullptr,
-            has_1bit() ? (alpha1.mutable_data()   + old_n) : nullptr,
-            has_e8()   ? (e8_codes.mutable_data() + old_n * static_cast<size_t>(nb1)) : nullptr,
-            has_e8()   ? (e8_alpha.mutable_data() + old_n) : nullptr,
-            has_fp16() ? (fp16_all.mutable_data() + old_n * static_cast<size_t>(edim)) : nullptr
-        );
-
+        // All throwing operations succeeded; commit deferred MIPS rescale & ntotal noexcept!
+        if (do_mips_rescale && old_n > 0) {
+            rescale_fp16_buffer(alpha4.mutable_data(), old_n, mips_ratio);
+            if (use_apl())  rescale_fp16_buffer(beta_apl.mutable_data(), old_n, mips_ratio);
+            if (has_1bit()) rescale_fp16_buffer(alpha1.mutable_data(), old_n, mips_ratio);
+            if (has_e8())   rescale_fp16_buffer(e8_alpha.mutable_data(), old_n, mips_ratio);
+            if (has_fp16()) rescale_fp16_buffer(fp16_all.mutable_data(), old_n * static_cast<size_t>(edim), mips_ratio);
+        }
+        mips_norm_scale = eff_mips_scale;
+        mips_max_norm_  = eff_mips_max;
         ntotal = static_cast<int32_t>(new_n);
         return Status::kOk;
     }
@@ -272,8 +338,11 @@ public:
                 }
             }
         } else {
+            if (ext_ids.size() < static_cast<size_t>(ntotal)) {
+                return Status::kErrCorrupt;
+            }
             const int64_t* eid = ext_ids.data();
-            const int32_t lim = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(ntotal), ext_ids.size()));
+            const int32_t lim = ntotal;
             if (n_ids > 16) {
                 std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
                 for (int32_t i = 0; i < lim; ++i) {
@@ -846,8 +915,41 @@ private:
         });
     }
 
+    void swap_state_unlocked(FlatIndex& other) noexcept {
+        using std::swap;
+        swap(plan, other.plan);
+        swap(metric, other.metric);
+        swap(flags, other.flags);
+        swap(mips_norm_scale, other.mips_norm_scale);
+        swap(ntotal, other.ntotal);
+        swap(is_readonly_view, other.is_readonly_view);
+        swap(mips_max_norm_, other.mips_max_norm_);
+        swap(mu_pole, other.mu_pole);
+        swap(packed4, other.packed4);
+        swap(alpha4, other.alpha4);
+        swap(beta_apl, other.beta_apl);
+        swap(packed1, other.packed1);
+        swap(alpha1, other.alpha1);
+        swap(e8_codes, other.e8_codes);
+        swap(e8_alpha, other.e8_alpha);
+        swap(fp16_all, other.fp16_all);
+        swap(ext_ids, other.ext_ids);
+        swap(deleted_bits, other.deleted_bits);
+        swap(mmap_owner, other.mmap_owner);
+    }
+
     Status open_svdb3(const char* path, bool as_mmap, bool verify_crc) {
+        // Hold WriteLock across the entire load+swap so concurrent add/remove operations
+        // remain strictly linearizable (zero lost writes) while keeping strong error safety.
         WriteLock lk(rw_mtx_);
+        FlatIndex tmp;
+        Status st = tmp.open_svdb3_fresh(path, as_mmap, verify_crc);
+        if (st != Status::kOk) return st;
+        swap_state_unlocked(tmp);
+        return Status::kOk;
+    }
+
+    Status open_svdb3_fresh(const char* path, bool as_mmap, bool verify_crc) {
         Svdb3Reader rdr;
         Status st = rdr.open(path, "SVDB3FLT", verify_crc);
         if (st != Status::kOk) return st;

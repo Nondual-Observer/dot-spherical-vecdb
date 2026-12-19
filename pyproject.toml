@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dot-spherical-vecdb"
-version = "2.3.1"
+version = "2.4.0"
 description = "Dataset-Free Zero-Padding Non-Power-of-Two Paley Type-II 4-Bit Spherical Vector Database Engine (C++17 + C99 ABI)"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -39,6 +39,23 @@ vectordbbench = [
     "pydantic>=2.0",
     "click>=8.0",
 ]
+sisap = [
+    "h5py>=3.8",
+]
 
 [tool.setuptools]
 py-modules = ["paley_core", "spherical_index", "benchmark_cli"]
+packages = [
+    "integrations",
+    "integrations.ann_benchmarks",
+    "integrations.sisap",
+    "integrations.vectordbbench",
+    "integrations.vibe",
+]
+include-package-data = true
+
+[tool.setuptools.package-data]
+"integrations.ann_benchmarks" = ["config.yml", "Dockerfile"]
+"integrations.sisap" = ["Dockerfile"]
+"integrations.vectordbbench" = ["README.md"]
+"integrations.vibe" = ["config.yml", "image.def"]

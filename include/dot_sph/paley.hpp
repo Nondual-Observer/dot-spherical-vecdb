@@ -19,8 +19,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace dot_sph {
@@ -50,17 +51,9 @@ inline bool is_odd_prime(int32_t n) noexcept {
 
 // Build normalized symmetric self-inverse Paley Type-II Hadamard matrix H_m / sqrt(m)
 // Identical bit-for-bit to `paley_core.build_paley2_matrix(m)`.
-inline const std::vector<float>& get_paley2_matrix(int32_t m) {
-    static std::mutex cache_mtx;
-    static std::unordered_map<int32_t, std::vector<float>> cache;
-    std::lock_guard<std::mutex> lk(cache_mtx);
-    auto it = cache.find(m);
-    if (it != cache.end()) return it->second;
-
+inline std::vector<float> build_paley2_matrix_uncached(int32_t m) {
     if (m == 1) {
-        auto& v = cache[1];
-        v.assign(1, 1.0f);
-        return v;
+        return std::vector<float>(1, 1.0f);
     }
 
     const int32_t q = (m / 2) - 1;
@@ -156,10 +149,39 @@ inline const std::vector<float>& get_paley2_matrix(int32_t m) {
             H[static_cast<size_t>(2 * i + 1) * m + (2 * j + 1)] = b11;
         }
     }
+    return H;
+}
 
-    auto& slot = cache[m];
-    slot = std::move(H);
-    return slot;
+// Race-free, rehash-free process-wide Paley matrix table:
+//   - All 15 canonical `kSupportedPaleyM` sizes live in a fixed `std::array` of
+//     `std::once_flag`-guarded immutable vectors (guaranteed stable `.data()` pointers
+//     and C++17 happens-before visibility with zero lock contention after first init).
+//   - Any non-standard direct call falls back to a mutex-guarded `std::deque` whose
+//     `emplace_back` never invalidates existing references or `.data()` pointers.
+inline const std::vector<float>& get_paley2_matrix(int32_t m) {
+    struct PaleySlot {
+        std::once_flag once;
+        std::vector<float> mat;
+    };
+    static std::array<PaleySlot, 15> kFixedSlots;
+    for (size_t idx = 0; idx < 15; ++idx) {
+        if (kSupportedPaleyM[idx] == m) {
+            auto& slot = kFixedSlots[idx];
+            std::call_once(slot.once, [m, &slot]() {
+                slot.mat = build_paley2_matrix_uncached(m);
+            });
+            return slot.mat;
+        }
+    }
+
+    static std::mutex extra_mtx;
+    static std::deque<std::pair<int32_t, std::vector<float>>> extra_slots;
+    std::lock_guard<std::mutex> lk(extra_mtx);
+    for (const auto& kv : extra_slots) {
+        if (kv.first == m) return kv.second;
+    }
+    extra_slots.emplace_back(m, build_paley2_matrix_uncached(m));
+    return extra_slots.back().second;
 }
 
 inline bool find_single_paley_block(int32_t dim, bool require_mult32, PaleyBlock& out) noexcept {

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PEP 517 native C++17 shared-library builder for DOT Spherical VecDB (`v2.3.1 / SVDB3`).
-Compiles `src/c_api.cpp` into `libsph_vecdb_neon.{dylib,so,dll}` inside the wheel / editable install.
+PEP 517 native C++17 shared-library builder for DOT Spherical VecDB (`v2.4.0 / SVDB3`).
+Compiles baseline-ISA main TUs (`src/c_api.cpp`, `src/simd_dispatch.cpp`) plus isolated
+SIMD TUs (`src/simd_neon.cpp`, `src/simd_avx2.cpp`) with runtime CPUID/HWCAP dispatch
+into `libsph_vecdb_neon.{dylib,so,dll}` with Python-version-independent `py3-none-<plat>` wheel tags.
 
 License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
 No patent license is granted for commercial use.
@@ -14,10 +16,19 @@ import platform
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+
+try:
+    from setuptools.command.bdist_wheel import bdist_wheel as _BaseBdistWheel
+except ImportError:
+    try:
+        from wheel.bdist_wheel import bdist_wheel as _BaseBdistWheel  # type: ignore[no-redef]
+    except ImportError:
+        _BaseBdistWheel = None  # type: ignore[assignment,misc]
 
 
 def _lib_filename() -> str:
@@ -29,7 +40,7 @@ def _lib_filename() -> str:
 
 
 class _BuildNativeSharedLib(build_ext):
-    """Compile `src/c_api.cpp` as a pure C99-ABI shared library (ARM64 NEON / x86_64 AVX2 / Portable C++17)."""
+    """Compile a pure C99-ABI shared library with runtime CPUID/HWCAP SIMD dispatch."""
 
     def get_ext_filename(self, ext_name: str) -> str:
         return _lib_filename()
@@ -42,20 +53,61 @@ class _BuildNativeSharedLib(build_ext):
         out_path = Path(self.get_ext_fullpath(ext.name))
         out_path.parent.mkdir(parents=True, exist_ok=True)
         root = Path(__file__).resolve().parent
-        src = str(root / "src" / "c_api.cpp")
         inc = str(root / "include")
+        mach = platform.machine().lower()
+        force_portable = os.environ.get("SPH_FORCE_PORTABLE", "0") == "1"
 
         if sys.platform == "win32":
-            ext.extra_compile_args = ["/std:c++17", "/O2", "/EHsc", "/DDOT_SPH_BUILDING_DLL=1"]
-            super().build_extension(ext)
+            if force_portable:
+                ext.sources = ["src/c_api.cpp"]
+                ext.extra_compile_args = [
+                    "/std:c++17", "/O2", "/EHsc",
+                    "/DDOT_SPH_BUILDING_DLL=1", "/DSPH_FORCE_PORTABLE=1",
+                ]
+                super().build_extension(ext)
+                return
+
+            # Compile baseline TUs without /arch:AVX2 and isolate simd_avx2.cpp with /arch:AVX2
+            with tempfile.TemporaryDirectory(prefix="dot_sph_win_") as tmpd:
+                base_args = [
+                    "/std:c++17", "/O2", "/EHsc",
+                    "/DDOT_SPH_BUILDING_DLL=1", "/DDOT_SPH_RUNTIME_DISPATCH=1",
+                ]
+                objs = self.compiler.compile(
+                    [str(root / "src" / "c_api.cpp"), str(root / "src" / "simd_dispatch.cpp"), str(root / "src" / "simd_neon.cpp")],
+                    output_dir=tmpd,
+                    include_dirs=[inc],
+                    extra_postargs=base_args,
+                )
+                avx2_args = [*base_args, "/arch:AVX2"] if mach in ("x86_64", "amd64") else base_args
+                try:
+                    objs += self.compiler.compile(
+                        [str(root / "src" / "simd_avx2.cpp")],
+                        output_dir=tmpd,
+                        include_dirs=[inc],
+                        extra_postargs=avx2_args,
+                    )
+                except Exception:
+                    objs += self.compiler.compile(
+                        [str(root / "src" / "simd_avx2.cpp")],
+                        output_dir=tmpd,
+                        include_dirs=[inc],
+                        extra_postargs=base_args,
+                    )
+                self.compiler.link_shared_object(
+                    objs,
+                    str(out_path),
+                    target_lang="c++",
+                )
             return
 
         cxx_cmd = shlex.split(os.environ.get("CXX", "c++"))
         shared_flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
-        base = [
+        common_compile = [
             *cxx_cmd,
             "-std=c++17",
             "-O3",
+            "-fPIC",
             "-fvisibility=hidden",
             "-Wall",
             "-Wextra",
@@ -63,44 +115,97 @@ class _BuildNativeSharedLib(build_ext):
             "-DDOT_SPH_BUILDING_DLL=1",
             f"-I{inc}",
             "-pthread",
-            *shared_flags,
         ]
 
-        mach = platform.machine().lower()
-        force_portable = os.environ.get("SPH_FORCE_PORTABLE", "0") == "1"
         if force_portable:
-            arch_candidates = [["-DSPH_FORCE_PORTABLE=1"]]
-        elif mach in ("arm64", "aarch64"):
-            arch_candidates = [
-                ["-march=armv8.2-a+dotprod+fp16"],
-                ["-DSPH_FORCE_PORTABLE=1"],
+            cmd = [
+                *common_compile,
+                "-DSPH_FORCE_PORTABLE=1",
+                *shared_flags,
+                str(root / "src" / "c_api.cpp"),
+                "-o",
+                str(out_path),
             ]
-        elif mach in ("x86_64", "amd64"):
-            arch_candidates = [
-                ["-mavx2", "-mfma", "-mf16c", "-mpopcnt"],
-                ["-DSPH_FORCE_PORTABLE=1"],
-            ]
-        else:
-            arch_candidates = [["-DSPH_FORCE_PORTABLE=1"]]
-
-        last_err = None
-        for arch_flags in arch_candidates:
-            cmd = [*base, *arch_flags, src, "-o", str(out_path)]
             res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode == 0:
-                return
-            last_err = res.stderr
-        raise RuntimeError(f"Failed to compile DOT Spherical VecDB C++17 engine:\n{last_err}")
+            if res.returncode != 0:
+                raise RuntimeError(f"Failed to compile portable DOT Spherical VecDB engine:\n{res.stderr}")
+            return
+
+        rt_compile = [*common_compile, "-DDOT_SPH_RUNTIME_DISPATCH=1"]
+
+        def _compile_tu(src_path: Path, obj_path: Path, extra_candidates: list[list[str]]) -> None:
+            last_err = ""
+            for extra in extra_candidates:
+                cmd = [*rt_compile, *extra, "-c", str(src_path), "-o", str(obj_path)]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode == 0:
+                    return
+                last_err = res.stderr
+            raise RuntimeError(f"Failed to compile {src_path.name}:\n{last_err}")
+
+        with tempfile.TemporaryDirectory(prefix="dot_sph_build_") as tmpd:
+            td = Path(tmpd)
+            obj_capi = td / "c_api.o"
+            obj_disp = td / "simd_dispatch.o"
+            obj_neon = td / "simd_neon.o"
+            obj_avx2 = td / "simd_avx2.o"
+
+            # Baseline ISA TUs: NEVER pass -mavx2 / -march=armv8.2-a+dotprod!
+            _compile_tu(root / "src" / "c_api.cpp", obj_capi, [[]])
+            _compile_tu(root / "src" / "simd_dispatch.cpp", obj_disp, [[]])
+
+            if mach in ("arm64", "aarch64"):
+                _compile_tu(root / "src" / "simd_neon.cpp", obj_neon, [["-march=armv8.2-a+dotprod+fp16"], []])
+                _compile_tu(root / "src" / "simd_avx2.cpp", obj_avx2, [[]])
+            elif mach in ("x86_64", "amd64"):
+                _compile_tu(root / "src" / "simd_neon.cpp", obj_neon, [[]])
+                _compile_tu(root / "src" / "simd_avx2.cpp", obj_avx2, [["-mavx2", "-mfma", "-mf16c", "-mpopcnt"], []])
+            else:
+                _compile_tu(root / "src" / "simd_neon.cpp", obj_neon, [[]])
+                _compile_tu(root / "src" / "simd_avx2.cpp", obj_avx2, [[]])
+
+            link_cmd = [
+                *cxx_cmd,
+                *shared_flags,
+                "-pthread",
+                str(obj_capi),
+                str(obj_disp),
+                str(obj_neon),
+                str(obj_avx2),
+                "-o",
+                str(out_path),
+            ]
+            res = subprocess.run(link_cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"Failed to link DOT Spherical VecDB engine:\n{res.stderr}")
+
+
+cmdclass: dict[str, type] = {"build_ext": _BuildNativeSharedLib}
+
+if _BaseBdistWheel is not None:
+    class _BdistWheelPy3None(_BaseBdistWheel):
+        """Emit Python-version-independent `py3-none-<platform>` wheels (pure ctypes C99 ABI)."""
+
+        def get_tag(self) -> tuple[str, str, str]:
+            _py, _abi, plat = super().get_tag()
+            return ("py3", "none", plat)
+
+    cmdclass["bdist_wheel"] = _BdistWheelPy3None
 
 
 setup(
     ext_modules=[
         Extension(
             name="libsph_vecdb_neon",
-            sources=["src/c_api.cpp"],
+            sources=[
+                "src/c_api.cpp",
+                "src/simd_dispatch.cpp",
+                "src/simd_neon.cpp",
+                "src/simd_avx2.cpp",
+            ],
             include_dirs=["include"],
             language="c++",
         )
     ],
-    cmdclass={"build_ext": _BuildNativeSharedLib},
+    cmdclass=cmdclass,
 )

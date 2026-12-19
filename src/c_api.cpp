@@ -162,6 +162,9 @@ DOT_SPH_API dot_sph_status_t dot_sph_paley_transform_batch(
 ) {
     return guard_c_api("dot_sph_paley_transform_batch", [&]() {
         if (!handle || !x_raw || !y_rot || n_vecs <= 0) return dot_sph::Status::kErrInvalidArg;
+        if (!dot_sph::all_finite_f32(x_raw, static_cast<size_t>(n_vecs) * static_cast<size_t>(handle->impl.raw_dim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         handle->impl.transform_batch(x_raw, n_vecs, y_rot, n_threads);
         return dot_sph::Status::kOk;
     });
@@ -172,6 +175,9 @@ DOT_SPH_API dot_sph_status_t dot_sph_paley_inverse_one(
 ) {
     return guard_c_api("dot_sph_paley_inverse_one", [&]() {
         if (!handle || !y_rot || !x_out) return dot_sph::Status::kErrInvalidArg;
+        if (!dot_sph::all_finite_f32(y_rot, static_cast<size_t>(handle->impl.eff_dim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         std::vector<float> scratch(static_cast<size_t>(handle->impl.eff_dim));
         handle->impl.inverse_one_with_scratch(y_rot, x_out, scratch.data());
         return dot_sph::Status::kOk;
@@ -213,7 +219,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_flat_add(
     dot_sph_flat_t handle, const float* x_raw, const int64_t* ids, int32_t n_vecs, int32_t n_threads
 ) {
     return guard_c_api("dot_sph_flat_add", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !x_raw || n_vecs <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(x_raw, static_cast<size_t>(n_vecs) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.add_raw(x_raw, ids, n_vecs, n_threads);
     });
 }
@@ -234,7 +244,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_flat_search(
     int64_t* out_ids, float* out_scores
 ) {
     return guard_c_api("dot_sph_flat_search", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !q_raw || n_queries <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(q_raw, static_cast<size_t>(n_queries) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.search_raw(
             q_raw, n_queries, top_k, cascade_1bit_m, rerank_k,
             allow_bits, allow_words, n_threads, out_ids, out_scores
@@ -295,10 +309,35 @@ DOT_SPH_API dot_sph_status_t dot_sph_flat_raw_buffers(
     const uint8_t** out_packed1,
     const uint16_t** out_alpha1
 ) {
-    return guard_c_api("dot_sph_flat_raw_buffers", [&]() {
+    dot_sph_status_t rc = guard_c_api("dot_sph_flat_raw_buffers", [&]() {
         if (!handle) return dot_sph::Status::kErrInvalidArg;
-        handle->impl.get_raw_buffers_safe(out_packed4, out_alpha4, out_beta_apl, out_packed1, out_alpha1);
-        return dot_sph::Status::kOk;
+        return handle->impl.get_raw_buffers_safe(
+            out_packed4, out_alpha4, out_beta_apl, out_packed1, out_alpha1);
+    });
+    if (rc == DOT_SPH_ERR_INVALID_ARG && handle) {
+        set_tls_error(
+            "dot_sph_flat_raw_buffers",
+            "requires immutable read-only mmap index; use dot_sph_flat_copy_raw_buffers for mutable RAM indices"
+        );
+    }
+    return rc;
+}
+
+DOT_SPH_API dot_sph_status_t dot_sph_flat_copy_raw_buffers(
+    const dot_sph_flat_t handle,
+    uint8_t* out_packed4,
+    uint16_t* out_alpha4,
+    uint16_t* out_beta_apl,
+    uint8_t* out_packed1,
+    uint16_t* out_alpha1,
+    int32_t max_n,
+    int32_t* out_actual_n
+) {
+    return guard_c_api("dot_sph_flat_copy_raw_buffers", [&]() {
+        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        return handle->impl.copy_raw_buffers_safe(
+            out_packed4, out_alpha4, out_beta_apl, out_packed1, out_alpha1, max_n, out_actual_n
+        );
     });
 }
 
@@ -308,7 +347,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_flat_search_1bit(
     int64_t* out_ids, float* out_scores
 ) {
     return guard_c_api("dot_sph_flat_search_1bit", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !q_raw) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(q_raw, static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.search_1bit_raw(q_raw, top_k, allow_bits, allow_words, n_threads, out_ids, out_scores);
     });
 }
@@ -359,7 +402,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_ivf_train(
     dot_sph_ivf_t handle, const float* x_raw, int32_t n_vecs, int32_t n_iters, int32_t n_threads
 ) {
     return guard_c_api("dot_sph_ivf_train", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !x_raw || n_vecs <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(x_raw, static_cast<size_t>(n_vecs) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.train_raw(x_raw, n_vecs, n_iters, n_threads);
     });
 }
@@ -368,7 +415,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_ivf_add(
     dot_sph_ivf_t handle, const float* x_raw, const int64_t* ids, int32_t n_vecs, int32_t n_threads
 ) {
     return guard_c_api("dot_sph_ivf_add", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !x_raw || n_vecs <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(x_raw, static_cast<size_t>(n_vecs) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.add_raw(x_raw, ids, n_vecs, n_threads);
     });
 }
@@ -396,7 +447,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_ivf_search(
     int64_t* out_ids, float* out_scores
 ) {
     return guard_c_api("dot_sph_ivf_search", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !q_raw || n_queries <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(q_raw, static_cast<size_t>(n_queries) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.search_raw(
             q_raw, n_queries, top_k, nprobe, prefilter_1bit_m, rerank_k,
             allow_bits, allow_words, n_threads, out_ids, out_scores
@@ -490,7 +545,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_hnsw_add(
     dot_sph_hnsw_t handle, const float* x_raw, const int64_t* ids, int32_t n_vecs, int32_t n_threads
 ) {
     return guard_c_api("dot_sph_hnsw_add", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !x_raw || n_vecs <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(x_raw, static_cast<size_t>(n_vecs) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.add_raw(x_raw, ids, n_vecs, n_threads);
     });
 }
@@ -511,7 +570,11 @@ DOT_SPH_API dot_sph_status_t dot_sph_hnsw_search(
     int64_t* out_ids, float* out_scores
 ) {
     return guard_c_api("dot_sph_hnsw_search", [&]() {
-        if (!handle) return dot_sph::Status::kErrInvalidArg;
+        if (!handle || !q_raw || n_queries <= 0) return dot_sph::Status::kErrInvalidArg;
+        const int32_t rdim = handle->impl.raw_dim_safe();
+        if (rdim <= 0 || !dot_sph::all_finite_f32(q_raw, static_cast<size_t>(n_queries) * static_cast<size_t>(rdim))) {
+            return dot_sph::Status::kErrInvalidArg;
+        }
         return handle->impl.search_raw(
             q_raw, n_queries, top_k, ef_search, rerank_k,
             allow_bits, allow_words, n_threads, out_ids, out_scores

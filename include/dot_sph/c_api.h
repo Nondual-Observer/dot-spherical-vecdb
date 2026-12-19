@@ -1,6 +1,6 @@
 /* include/dot_sph/c_api.h
  * =============================================================================
- * Pure C99 Public ABI for DOT Spherical VecDB Engine (`v2.3.1 / SVDB3`).
+ * Pure C99 Public ABI for DOT Spherical VecDB Engine (`v2.4.0 / SVDB3`).
  * Zero C++ types — directly usable from C99, C++, Python (`ctypes`), Rust, Go.
  *
  * License: DOT Spherical VecDB Non-Commercial Research License v1.0 (see LICENSE).
@@ -117,6 +117,11 @@ DOT_SPH_API uint32_t dot_sph_flat_sign_mode(const dot_sph_flat_t handle);
 DOT_SPH_API uint64_t dot_sph_flat_ram_bytes(const dot_sph_flat_t handle);
 DOT_SPH_API int32_t  dot_sph_flat_is_readonly(const dot_sph_flat_t handle);
 DOT_SPH_API int32_t  dot_sph_flat_has_ext_ids(const dot_sph_flat_t handle);
+/* Zero-copy pointers into immutable `is_readonly` (mmap) Flat indices.
+ * Returns `DOT_SPH_ERR_INVALID_ARG` on mutable RAM indices to prevent UAF under
+ * concurrent `add`; for mutable indices, ALWAYS use `dot_sph_flat_copy_raw_buffers()`.
+ * Returned pointers remain valid until `dot_sph_flat_destroy(handle)` (no in-place reload
+ * exists in the C99 ABI; in C++ do not call `load()`/`view_mmap()` concurrently on the handle). */
 DOT_SPH_API dot_sph_status_t dot_sph_flat_raw_buffers(
     const dot_sph_flat_t handle,
     const uint8_t** out_packed4,
@@ -124,6 +129,16 @@ DOT_SPH_API dot_sph_status_t dot_sph_flat_raw_buffers(
     const uint16_t** out_beta_apl,
     const uint8_t** out_packed1,
     const uint16_t** out_alpha1);
+/* Thread-safe atomic snapshot copy under a single ReadLock (0 UAF / 0 TOCTOU vs concurrent add). */
+DOT_SPH_API dot_sph_status_t dot_sph_flat_copy_raw_buffers(
+    const dot_sph_flat_t handle,
+    uint8_t* out_packed4,
+    uint16_t* out_alpha4,
+    uint16_t* out_beta_apl,
+    uint8_t* out_packed1,
+    uint16_t* out_alpha1,
+    int32_t max_n,
+    int32_t* out_actual_n);
 DOT_SPH_API dot_sph_status_t dot_sph_flat_search_1bit(
     const dot_sph_flat_t handle, const float* q_raw, int32_t top_k,
     const uint64_t* allow_bits, size_t allow_words, int32_t n_threads,

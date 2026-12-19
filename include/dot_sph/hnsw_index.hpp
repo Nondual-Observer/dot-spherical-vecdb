@@ -22,6 +22,7 @@
 #include "thread_pool.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -93,9 +95,12 @@ public:
     DualStore<int32_t> csr_upper_offsets;
     DualStore<int32_t> csr_upper_flat;
 
-    // Mutable upper-layer adjacency & Proposition 2(b)(ii) pinned-tree prefix count during build
+    // Mutable upper-layer adjacency & Proposition 2(b)(ii) pinned-tree prefix count (RAM or zero-copy mmap)
     std::vector<std::vector<std::vector<int32_t>>> upper_adj;
-    std::vector<uint8_t> pinned0;
+    DualStore<uint8_t> pinned0;
+
+    static constexpr int32_t kBuildMaxHnswLevel = 16;
+    static constexpr int32_t kLoadMaxHnswLevel  = 32;
 
     std::shared_ptr<MmapRegion> mmap_owner;
 
@@ -168,7 +173,7 @@ public:
         if (is_upper_csr_flat) {
             total += csr_upper_offsets.byte_size() + csr_upper_flat.byte_size();
         } else {
-            total += pinned0.size() * sizeof(uint8_t);
+            total += pinned0.byte_size();
             const size_t lim = std::min<size_t>(nt, upper_adj.size());
             for (size_t i = 0; i < lim; ++i) {
                 for (const auto& v : upper_adj[i]) total += v.size() * sizeof(int32_t);
@@ -177,7 +182,9 @@ public:
         return total;
     }
 
-    // Add raw vectors [N, raw_dim]: encodes directly to 4-bit (0 FP32 retained!) & inserts in parallel
+    // Add raw vectors [N, raw_dim]: encodes directly to 4-bit (0 FP32 retained!) & inserts in parallel.
+    // Strong exception safety: any `std::bad_alloc` during capacity growth, encoding, or graph insertion
+    // rolls back all modified old-node adjacency lists, entry points, and metadata cleanly (noexcept).
     Status add_raw(const float* X_raw, const int64_t* ids, int32_t N, int32_t n_threads = 4) {
         if (!X_raw || N <= 0) return Status::kErrInvalidArg;
         WriteLock lk(rw_mtx_);
@@ -185,7 +192,6 @@ public:
         if (plan.eff_dim <= 0) return Status::kErrInvalidArg;
         if (ntotal > INT32_MAX - N) return Status::kErrOutOfMem;
 
-        ensure_mutable_upper_unlocked();
         const int32_t rdim = plan.raw_dim;
         const int32_t edim = plan.eff_dim;
         const int32_t half = edim >> 1;
@@ -193,57 +199,100 @@ public:
 
         const int32_t base_id   = ntotal;
         const int32_t new_total = base_id + N;
+        const int32_t old_enter_node = enter_node;
+        const int32_t old_max_level  = max_level;
+        const bool old_had_ext_ids   = !ext_ids.empty();
+        const bool old_had_del_bits  = !deleted_bits.empty();
+        const bool old_had_pole      = !mu_pole.empty();
+        const float old_mips_scale   = mips_norm_scale;
+        const float old_mips_max     = mips_max_norm_;
+
+        HnswTxnLog txn(base_id);
+        bool did_mips_rescale = false;
+        std::vector<uint16_t> bak_alpha4, bak_beta, bak_e8a, bak_fp16;
+
+        auto rollback_all = [&]() noexcept {
+            txn.rollback_unlocked(*this, new_total);
+            enter_node = old_enter_node;
+            max_level  = old_max_level;
+            ntotal     = base_id;
+            if (old_had_ext_ids) ext_ids.vec().resize(static_cast<size_t>(base_id));
+            else ext_ids.clear();
+            if (old_had_del_bits) deleted_bits.vec().resize((static_cast<size_t>(base_id) + 63u) >> 6);
+            else deleted_bits.clear();
+            if (!old_had_pole) mu_pole.clear();
+            if (did_mips_rescale && base_id > 0) {
+                const size_t old_sz = static_cast<size_t>(base_id);
+                if (!bak_alpha4.empty()) std::memcpy(alpha4.mutable_data(), bak_alpha4.data(), old_sz * sizeof(uint16_t));
+                if (use_apl() && !bak_beta.empty()) std::memcpy(beta_apl.mutable_data(), bak_beta.data(), old_sz * sizeof(uint16_t));
+                if (has_e8() && !bak_e8a.empty()) std::memcpy(e8_alpha.mutable_data(), bak_e8a.data(), old_sz * sizeof(uint16_t));
+                if (has_fp16() && !bak_fp16.empty()) std::memcpy(fp16_all.mutable_data(), bak_fp16.data(), old_sz * static_cast<size_t>(edim) * sizeof(uint16_t));
+            }
+            mips_norm_scale = old_mips_scale;
+            mips_max_norm_  = old_mips_max;
+        };
+
         try {
+            ensure_mutable_upper_unlocked();
             reserve_capacity_unlocked(new_total);
             append_ext_ids_and_deleted_unlocked(ids, N);
-        } catch (const std::bad_alloc&) {
-            return Status::kErrOutOfMem;
-        }
 
-        if (ntotal == 0) {
-            mips_norm_scale = 1.0f;
-            mips_max_norm_ = 0.0f;
-            if (use_apl() && mu_pole.empty()) {
-                compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
-            }
-        }
-        if (metric == Metric::kMips) {
-            const float bmax = compute_batch_max_norm(X_raw, N, rdim);
-            if (bmax > 0.0f) {
-                if (ntotal == 0 || mips_max_norm_ <= 0.0f) {
-                    mips_max_norm_ = bmax;
-                    mips_norm_scale = bmax / 64.0f;
-                } else if (bmax > mips_max_norm_ * 4.0f) {
-                    const float new_scale = bmax / 64.0f;
-                    const float ratio = mips_norm_scale / new_scale;
-                    const size_t old_sz = static_cast<size_t>(ntotal);
-                    rescale_fp16_buffer(alpha4.mutable_data(), old_sz, ratio);
-                    if (use_apl())  rescale_fp16_buffer(beta_apl.mutable_data(), old_sz, ratio);
-                    if (has_e8())   rescale_fp16_buffer(e8_alpha.mutable_data(), old_sz, ratio);
-                    if (has_fp16()) rescale_fp16_buffer(fp16_all.mutable_data(), old_sz * static_cast<size_t>(edim), ratio);
-                    mips_norm_scale = new_scale;
-                    mips_max_norm_ = bmax;
-                } else if (bmax > mips_max_norm_) {
-                    mips_max_norm_ = bmax;
+            if (base_id == 0) {
+                mips_norm_scale = 1.0f;
+                mips_max_norm_ = 0.0f;
+                if (use_apl() && mu_pole.empty()) {
+                    compute_apl_pole_raw(X_raw, N, rdim, edim, mu_pole);
                 }
             }
+            if (metric == Metric::kMips) {
+                const float bmax = compute_batch_max_norm(X_raw, N, rdim);
+                if (bmax > 0.0f) {
+                    if (base_id == 0 || mips_max_norm_ <= 0.0f) {
+                        mips_max_norm_ = bmax;
+                        mips_norm_scale = bmax / 64.0f;
+                    } else if (bmax > mips_max_norm_ * 4.0f) {
+                        const float new_scale = bmax / 64.0f;
+                        const float ratio = mips_norm_scale / new_scale;
+                        const size_t old_sz = static_cast<size_t>(base_id);
+                        bak_alpha4.assign(alpha4.data(), alpha4.data() + old_sz);
+                        if (use_apl())  bak_beta.assign(beta_apl.data(), beta_apl.data() + old_sz);
+                        if (has_e8())   bak_e8a.assign(e8_alpha.data(), e8_alpha.data() + old_sz);
+                        if (has_fp16()) bak_fp16.assign(fp16_all.data(), fp16_all.data() + old_sz * static_cast<size_t>(edim));
+                        rescale_fp16_buffer(alpha4.mutable_data(), old_sz, ratio);
+                        if (use_apl())  rescale_fp16_buffer(beta_apl.mutable_data(), old_sz, ratio);
+                        if (has_e8())   rescale_fp16_buffer(e8_alpha.mutable_data(), old_sz, ratio);
+                        if (has_fp16()) rescale_fp16_buffer(fp16_all.mutable_data(), old_sz * static_cast<size_t>(edim), ratio);
+                        did_mips_rescale = true;
+                        mips_norm_scale = new_scale;
+                        mips_max_norm_ = bmax;
+                    } else if (bmax > mips_max_norm_) {
+                        mips_max_norm_ = bmax;
+                    }
+                }
+            }
+
+            const bool apl_active = use_apl() && !mu_pole.empty();
+            encode_global_batch_cpp(
+                X_raw, N, plan, metric, mips_norm_scale,
+                apl_active, apl_active ? mu_pole.data() : nullptr, nullptr,
+                false, has_e8(), has_fp16(), n_threads,
+                packed4.mutable_data() + static_cast<size_t>(base_id) * half,
+                alpha4.mutable_data()  + base_id,
+                use_apl()  ? (beta_apl.mutable_data() + base_id) : nullptr,
+                nullptr, nullptr,
+                has_e8()   ? (e8_codes.mutable_data() + static_cast<size_t>(base_id) * nb1) : nullptr,
+                has_e8()   ? (e8_alpha.mutable_data() + base_id) : nullptr,
+                has_fp16() ? (fp16_all.mutable_data() + static_cast<size_t>(base_id) * edim) : nullptr
+            );
+
+            insert_encoded_range_unlocked(base_id, N, plan.seed, n_threads, &txn);
+        } catch (const std::bad_alloc&) {
+            rollback_all();
+            return Status::kErrOutOfMem;
+        } catch (...) {
+            rollback_all();
+            throw;
         }
-
-        const bool apl_active = use_apl() && !mu_pole.empty();
-        encode_global_batch_cpp(
-            X_raw, N, plan, metric, mips_norm_scale,
-            apl_active, apl_active ? mu_pole.data() : nullptr, nullptr,
-            false, has_e8(), has_fp16(), n_threads,
-            packed4.mutable_data() + static_cast<size_t>(base_id) * half,
-            alpha4.mutable_data()  + base_id,
-            use_apl()  ? (beta_apl.mutable_data() + base_id) : nullptr,
-            nullptr, nullptr,
-            has_e8()   ? (e8_codes.mutable_data() + static_cast<size_t>(base_id) * nb1) : nullptr,
-            has_e8()   ? (e8_alpha.mutable_data() + base_id) : nullptr,
-            has_fp16() ? (fp16_all.mutable_data() + static_cast<size_t>(base_id) * edim) : nullptr
-        );
-
-        insert_encoded_range_unlocked(base_id, N, plan.seed, n_threads);
         return Status::kOk;
     }
 
@@ -270,22 +319,40 @@ public:
             }
         }
 
-        ensure_mutable_upper_unlocked();
         const int32_t base_id   = ntotal;
         const int32_t new_total = base_id + N;
-        reserve_capacity_unlocked(new_total);
-        append_ext_ids_and_deleted_unlocked(nullptr, N);
-        std::memcpy(packed4.mutable_data() + static_cast<size_t>(base_id) * half, in_p4, static_cast<size_t>(N) * half);
-        std::memcpy(alpha4.mutable_data()  + base_id, in_a4, static_cast<size_t>(N) * sizeof(uint16_t));
-        if (use_apl())  std::memcpy(beta_apl.mutable_data() + base_id, in_b_apl, static_cast<size_t>(N) * sizeof(uint16_t));
-        if (has_e8()) {
-            std::memcpy(e8_codes.mutable_data() + static_cast<size_t>(base_id) * nb1, in_e8, static_cast<size_t>(N) * nb1);
-            std::memcpy(e8_alpha.mutable_data() + base_id, in_ae8, static_cast<size_t>(N) * sizeof(uint16_t));
+        const int32_t old_enter_node = enter_node;
+        const int32_t old_max_level  = max_level;
+        const bool old_had_ext_ids   = !ext_ids.empty();
+        const bool old_had_del_bits  = !deleted_bits.empty();
+        HnswTxnLog txn(base_id);
+
+        try {
+            ensure_mutable_upper_unlocked();
+            reserve_capacity_unlocked(new_total);
+            append_ext_ids_and_deleted_unlocked(nullptr, N);
+            std::memcpy(packed4.mutable_data() + static_cast<size_t>(base_id) * half, in_p4, static_cast<size_t>(N) * half);
+            std::memcpy(alpha4.mutable_data()  + base_id, in_a4, static_cast<size_t>(N) * sizeof(uint16_t));
+            if (use_apl())  std::memcpy(beta_apl.mutable_data() + base_id, in_b_apl, static_cast<size_t>(N) * sizeof(uint16_t));
+            if (has_e8()) {
+                std::memcpy(e8_codes.mutable_data() + static_cast<size_t>(base_id) * nb1, in_e8, static_cast<size_t>(N) * nb1);
+                std::memcpy(e8_alpha.mutable_data() + base_id, in_ae8, static_cast<size_t>(N) * sizeof(uint16_t));
+            }
+            if (has_fp16()) {
+                std::memcpy(fp16_all.mutable_data() + static_cast<size_t>(base_id) * edim, in_fp16, static_cast<size_t>(N) * edim * sizeof(uint16_t));
+            }
+            insert_encoded_range_unlocked(base_id, N, seed, n_threads, &txn);
+        } catch (...) {
+            txn.rollback_unlocked(*this, new_total);
+            enter_node = old_enter_node;
+            max_level  = old_max_level;
+            ntotal     = base_id;
+            if (old_had_ext_ids) ext_ids.vec().resize(static_cast<size_t>(base_id));
+            else ext_ids.clear();
+            if (old_had_del_bits) deleted_bits.vec().resize((static_cast<size_t>(base_id) + 63u) >> 6);
+            else deleted_bits.clear();
+            throw;
         }
-        if (has_fp16()) {
-            std::memcpy(fp16_all.mutable_data() + static_cast<size_t>(base_id) * edim, in_fp16, static_cast<size_t>(N) * edim * sizeof(uint16_t));
-        }
-        insert_encoded_range_unlocked(base_id, N, seed, n_threads);
     }
 
     Status remove_ids(const int64_t* target_ids, int32_t n_ids, int32_t* out_removed = nullptr) {
@@ -311,10 +378,14 @@ public:
                 }
             }
         } else {
+            if (ext_ids.size() < static_cast<size_t>(ntotal)) {
+                return Status::kErrCorrupt;
+            }
             const int64_t* eid = ext_ids.data();
+            const int32_t lim = ntotal;
             if (n_ids > 16) {
                 std::unordered_set<int64_t> id_set(target_ids, target_ids + n_ids);
-                for (int32_t i = 0; i < ntotal; ++i) {
+                for (int32_t i = 0; i < lim; ++i) {
                     if (id_set.find(eid[i]) != id_set.end()) {
                         size_t w = static_cast<size_t>(i) >> 6;
                         uint64_t m = 1ULL << (static_cast<uint32_t>(i) & 63u);
@@ -322,7 +393,7 @@ public:
                     }
                 }
             } else {
-                for (int32_t i = 0; i < ntotal; ++i) {
+                for (int32_t i = 0; i < lim; ++i) {
                     for (int32_t k = 0; k < n_ids; ++k) {
                         if (eid[i] == target_ids[k]) {
                             size_t w = static_cast<size_t>(i) >> 6;
@@ -607,7 +678,7 @@ private:
 
     inline void pin_existing_edge_unlocked(int32_t u, int32_t target) noexcept {
         const uint8_t d = deg0[static_cast<size_t>(u)];
-        uint8_t& p = pinned0[static_cast<size_t>(u)];
+        uint8_t& p = pinned0.mutable_data()[static_cast<size_t>(u)];
         int32_t* base = adj0.mutable_data() + static_cast<size_t>(u) * M0;
         for (uint8_t i = 0; i < d; ++i) {
             if (base[i] == target) {
@@ -624,7 +695,8 @@ private:
     // in O(N * M0) when loading legacy `SVDBHNS2` or older `SVDB3HNS` files without `kSecPinned0`.
     void rebuild_spanning_tree_pins_unlocked() {
         const size_t cap = std::max<size_t>(static_cast<size_t>(capacity), static_cast<size_t>(ntotal));
-        pinned0.assign(cap, 0u);
+        pinned0.clear();
+        pinned0.resize(cap, 0u);
         if (ntotal <= 1 || enter_node < 0 || enter_node >= ntotal || adj0.is_view()) {
             has_valid_pinned0_ = true;
             return;
@@ -673,11 +745,115 @@ private:
 
         for (int32_t u = 0; u < ntotal; ++u) {
             if (deg0[static_cast<size_t>(u)] > 0 && pinned0[static_cast<size_t>(u)] == 0u) {
-                pinned0[static_cast<size_t>(u)] = 1u;
+                pinned0.mutable_data()[static_cast<size_t>(u)] = 1u;
             }
         }
         has_valid_pinned0_ = true;
     }
+
+    // Transactional rollback log for strong exception safety on OOM during `add_raw` / `add_batch_encoded`.
+    // Snapshots each pre-existing node `nb < base_id` BEFORE its first mutation so rollback is 100% noexcept.
+    struct HnswTxnLog {
+        struct L0Snap {
+            uint8_t deg = 0;
+            uint8_t pin = 0;
+            std::array<int32_t, 128> adj{};
+        };
+        int32_t base_id = 0;
+        std::mutex mtx;
+        std::unordered_map<int32_t, L0Snap> l0_snaps;
+        std::unordered_map<uint64_t, std::vector<int32_t>> upper_snaps;
+
+        explicit HnswTxnLog(int32_t base) noexcept : base_id(base) {}
+
+        void snapshot_layer0(int32_t nb, uint8_t d, uint8_t p, const int32_t* adj_row, int32_t m0) {
+            if (nb < 0 || nb >= base_id) return;
+            std::lock_guard<std::mutex> lk(mtx);
+            if (l0_snaps.find(nb) != l0_snaps.end()) return;
+            L0Snap snap;
+            snap.deg = d;
+            snap.pin = p;
+            const int32_t copy_n = std::min<int32_t>(m0, 128);
+            std::memcpy(snap.adj.data(), adj_row, static_cast<size_t>(copy_n) * sizeof(int32_t));
+            l0_snaps.emplace(nb, snap);
+        }
+
+        void snapshot_upper(int32_t nb, int32_t lvl, const std::vector<int32_t>& cur_vec) {
+            if (nb < 0 || nb >= base_id || lvl <= 0) return;
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(nb)) << 32)
+                               | static_cast<uint64_t>(static_cast<uint32_t>(lvl));
+            std::lock_guard<std::mutex> lk(mtx);
+            if (upper_snaps.find(key) != upper_snaps.end()) return;
+            std::vector<int32_t> copy = cur_vec;
+            upper_snaps.emplace(key, std::move(copy));
+        }
+
+        void rollback_unlocked(HnswIndex& idx, int32_t new_total) noexcept {
+            const int32_t m0 = idx.M0;
+            const int32_t copy_n = std::min<int32_t>(m0, 128);
+            for (const auto& kv : l0_snaps) {
+                const int32_t nb = kv.first;
+                if (nb >= 0 && nb < base_id && nb < idx.capacity) {
+                    idx.deg0.mutable_data()[static_cast<size_t>(nb)] = kv.second.deg;
+                    if (static_cast<size_t>(nb) < idx.pinned0.size()) {
+                        idx.pinned0.mutable_data()[static_cast<size_t>(nb)] = kv.second.pin;
+                    }
+                    std::memcpy(
+                        idx.adj0.mutable_data() + static_cast<size_t>(nb) * m0,
+                        kv.second.adj.data(),
+                        static_cast<size_t>(copy_n) * sizeof(int32_t)
+                    );
+                }
+            }
+            for (auto& kv : upper_snaps) {
+                const int32_t nb  = static_cast<int32_t>(kv.first >> 32);
+                const int32_t lvl = static_cast<int32_t>(kv.first & 0xFFFFFFFFULL);
+                if (nb >= 0 && nb < base_id && lvl >= 1 &&
+                    static_cast<size_t>(nb) < idx.upper_adj.size() &&
+                    static_cast<size_t>(lvl - 1) < idx.upper_adj[static_cast<size_t>(nb)].size()) {
+                    idx.upper_adj[static_cast<size_t>(nb)][static_cast<size_t>(lvl - 1)] = std::move(kv.second);
+                }
+            }
+            // Defense-in-depth sweep: guarantee zero dangling edges `>= base_id` remain in `[0..base_id)`
+            const int32_t old_lim = std::min<int32_t>(base_id, idx.capacity);
+            for (int32_t u = 0; u < old_lim; ++u) {
+                uint8_t d = idx.deg0[static_cast<size_t>(u)];
+                int32_t* row = idx.adj0.mutable_data() + static_cast<size_t>(u) * m0;
+                uint8_t out_d = 0;
+                for (uint8_t j = 0; j < d; ++j) {
+                    if (row[j] >= 0 && row[j] < base_id && row[j] != u) {
+                        row[out_d++] = row[j];
+                    }
+                }
+                idx.deg0.mutable_data()[static_cast<size_t>(u)] = out_d;
+                if (static_cast<size_t>(u) < idx.pinned0.size() && idx.pinned0[static_cast<size_t>(u)] > out_d) {
+                    idx.pinned0.mutable_data()[static_cast<size_t>(u)] = out_d;
+                }
+                if (static_cast<size_t>(u) < idx.upper_adj.size()) {
+                    for (auto& uv : idx.upper_adj[static_cast<size_t>(u)]) {
+                        size_t w = 0;
+                        for (size_t k = 0; k < uv.size(); ++k) {
+                            if (uv[k] >= 0 && uv[k] < base_id && uv[k] != u) {
+                                uv[w++] = uv[k];
+                            }
+                        }
+                        uv.resize(w);
+                    }
+                }
+            }
+            const int32_t clean_lim = std::min<int32_t>(new_total, idx.capacity);
+            for (int32_t u = base_id; u < clean_lim; ++u) {
+                idx.node_levels.mutable_data()[static_cast<size_t>(u)] = 0;
+                idx.deg0.mutable_data()[static_cast<size_t>(u)] = 0u;
+                if (static_cast<size_t>(u) < idx.pinned0.size()) idx.pinned0.mutable_data()[static_cast<size_t>(u)] = 0u;
+                int32_t* row = idx.adj0.mutable_data() + static_cast<size_t>(u) * m0;
+                for (int32_t j = 0; j < m0; ++j) row[j] = -1;
+                if (static_cast<size_t>(u) < idx.upper_adj.size()) {
+                    idx.upper_adj[static_cast<size_t>(u)].clear();
+                }
+            }
+        }
+    };
 
     void ensure_mutable_upper_unlocked() {
         if (!is_upper_csr_flat) {
@@ -689,7 +865,7 @@ private:
             return;
         }
         const size_t cap = std::max<size_t>(static_cast<size_t>(capacity), static_cast<size_t>(ntotal));
-        upper_adj.assign(cap, {});
+        std::vector<std::vector<std::vector<int32_t>>> tmp_upper(cap);
         if (ntotal > 0 && !csr_upper_offsets.empty()) {
             const int32_t* node_base = csr_upper_offsets.data();
             const int32_t* layer_off = csr_upper_offsets.data() + (static_cast<size_t>(ntotal) + 1);
@@ -697,18 +873,19 @@ private:
             for (int32_t u = 0; u < ntotal; ++u) {
                 const int32_t lv = node_levels[static_cast<size_t>(u)];
                 if (lv > 0) {
-                    upper_adj[static_cast<size_t>(u)].resize(static_cast<size_t>(lv));
+                    tmp_upper[static_cast<size_t>(u)].resize(static_cast<size_t>(lv));
                     const int32_t bslot = node_base[u];
                     for (int32_t l = 1; l <= lv; ++l) {
                         const int32_t e0 = layer_off[bslot + (l - 1)];
                         const int32_t e1 = layer_off[bslot + (l - 1) + 1];
                         if (e1 > e0 && flat != nullptr) {
-                            upper_adj[static_cast<size_t>(u)][static_cast<size_t>(l - 1)].assign(flat + e0, flat + e1);
+                            tmp_upper[static_cast<size_t>(u)][static_cast<size_t>(l - 1)].assign(flat + e0, flat + e1);
                         }
                     }
                 }
             }
         }
+        upper_adj = std::move(tmp_upper);
         csr_upper_offsets.clear();
         csr_upper_flat.clear();
         is_upper_csr_flat = false;
@@ -722,6 +899,7 @@ private:
 
     void reserve_capacity_unlocked(int32_t new_cap) {
         if (new_cap <= capacity) return;
+        const int32_t old_cap = capacity;
         int32_t target = new_cap;
         if (capacity > 0) {
             int64_t grow = static_cast<int64_t>(capacity)
@@ -730,24 +908,43 @@ private:
             if (grow > target) target = static_cast<int32_t>(grow);
         }
         const size_t c = static_cast<size_t>(target);
+        const size_t oc = static_cast<size_t>(old_cap);
         const size_t ed = static_cast<size_t>(plan.eff_dim);
         const size_t hd = ed >> 1;
         const size_t nb = ed >> 3;
 
-        packed4.vec().resize(c * hd, 0u);
-        alpha4.vec().resize(c, 0u);
-        if (use_apl()) beta_apl.vec().resize(c, 0u);
-        node_levels.vec().resize(c, 0);
-        deg0.vec().resize(c, 0u);
-        adj0.vec().resize(c * static_cast<size_t>(M0), -1);
-        upper_adj.resize(c);
-        pinned0.resize(c, 0u);
-        if (has_e8()) {
-            e8_codes.vec().resize(c * nb, 0u);
-            e8_alpha.vec().resize(c, 0u);
-        }
-        if (has_fp16()) {
-            fp16_all.vec().resize(c * ed, 0u);
+        try {
+            packed4.vec().resize(c * hd, 0u);
+            alpha4.vec().resize(c, 0u);
+            if (use_apl()) beta_apl.vec().resize(c, 0u);
+            node_levels.vec().resize(c, 0);
+            deg0.vec().resize(c, 0u);
+            adj0.vec().resize(c * static_cast<size_t>(M0), -1);
+            upper_adj.resize(c);
+            pinned0.vec().resize(c, 0u);
+            if (has_e8()) {
+                e8_codes.vec().resize(c * nb, 0u);
+                e8_alpha.vec().resize(c, 0u);
+            }
+            if (has_fp16()) {
+                fp16_all.vec().resize(c * ed, 0u);
+            }
+        } catch (...) {
+            // Shrinking back to `old_cap` is noexcept and prevents mixed-size internal storage
+            if (packed4.vec().size() > oc * hd) packed4.vec().resize(oc * hd);
+            if (alpha4.vec().size() > oc) alpha4.vec().resize(oc);
+            if (use_apl() && beta_apl.vec().size() > oc) beta_apl.vec().resize(oc);
+            if (node_levels.vec().size() > oc) node_levels.vec().resize(oc);
+            if (deg0.vec().size() > oc) deg0.vec().resize(oc);
+            if (adj0.vec().size() > oc * static_cast<size_t>(M0)) adj0.vec().resize(oc * static_cast<size_t>(M0));
+            if (upper_adj.size() > oc) upper_adj.resize(oc);
+            if (pinned0.vec().size() > oc) pinned0.vec().resize(oc);
+            if (has_e8()) {
+                if (e8_codes.vec().size() > oc * nb) e8_codes.vec().resize(oc * nb);
+                if (e8_alpha.vec().size() > oc) e8_alpha.vec().resize(oc);
+            }
+            if (has_fp16() && fp16_all.vec().size() > oc * ed) fp16_all.vec().resize(oc * ed);
+            throw;
         }
         capacity = target;
     }
@@ -973,15 +1170,17 @@ private:
     }
 
     // Prunes `nb`'s Layer-0 neighbor list + `new_u` down to `M0` while keeping
-    // the leading `pinned_cnt` spanning-tree edges `base[0 .. pinned_cnt - 1]` 100% intact!
-    void insert_or_prune_layer0_locked(
+    // the leading `pinned_cnt` spanning-tree edges `base[0 .. pinned_cnt - 1]` 100% intact.
+    // Returns true iff `new_u` is guaranteed present (and pinned when `pin_new_u == true`).
+    bool insert_or_prune_layer0_locked(
         int32_t nb,
         int32_t new_u,
         bool pin_new_u,
         int8_t* tmp_lo,
         int8_t* tmp_hi,
         std::vector<ScoreIdx>& scored,
-        std::vector<int32_t>& pruned
+        std::vector<int32_t>& pruned,
+        HnswTxnLog* txn
     ) {
         uint8_t* d_ptr = deg0.mutable_data();
         int32_t* base  = adj0.mutable_data() + static_cast<size_t>(nb) * M0;
@@ -993,26 +1192,37 @@ private:
             if (base[i] == new_u) { exist_pos = i; break; }
         }
         if (exist_pos >= 0) {
-            if (pin_new_u && exist_pos >= p_cnt && p_cnt < M0) {
+            if (pin_new_u) {
+                if (exist_pos < p_cnt) return true;
+                if (p_cnt >= M0) return false;
+                if (txn && nb < txn->base_id) {
+                    txn->snapshot_layer0(nb, static_cast<uint8_t>(d), static_cast<uint8_t>(p_cnt), base, M0);
+                }
                 std::swap(base[p_cnt], base[exist_pos]);
-                pinned0[static_cast<size_t>(nb)] = static_cast<uint8_t>(p_cnt + 1);
+                pinned0.mutable_data()[static_cast<size_t>(nb)] = static_cast<uint8_t>(p_cnt + 1);
             }
-            return;
+            return true;
+        }
+
+        if (txn && nb < txn->base_id) {
+            txn->snapshot_layer0(nb, static_cast<uint8_t>(d), static_cast<uint8_t>(p_cnt), base, M0);
         }
 
         if (d < M0) {
             base[d] = new_u;
             ++d;
-            if (pin_new_u && p_cnt < d) {
+            if (pin_new_u) {
+                if (p_cnt >= d) return false;
                 std::swap(base[p_cnt], base[d - 1]);
                 ++p_cnt;
-                pinned0[static_cast<size_t>(nb)] = static_cast<uint8_t>(p_cnt);
+                pinned0.mutable_data()[static_cast<size_t>(nb)] = static_cast<uint8_t>(p_cnt);
             }
             d_ptr[static_cast<size_t>(nb)] = static_cast<uint8_t>(d);
-            return;
+            return true;
         }
 
         // `d == M0`: preserve `base[0 .. p_cnt - 1]` (and `new_u` if `pin_new_u`), prune the rest!
+        // Compute scored/pruned BEFORE mutating `base`/`pinned0`/`deg0` for strong exception safety.
         float gs = 0.0f, b_nb = 0.0f;
         decode_node_as_query(nb, tmp_lo, tmp_hi, gs, b_nb);
         scored.clear();
@@ -1020,27 +1230,38 @@ private:
             float s = eval_sim_to_node(base[i], tmp_lo, tmp_hi, gs, b_nb);
             scored.emplace_back(std::isfinite(s) ? s : -FLT_MAX, base[i]);
         }
-        if (pin_new_u && p_cnt < M0) {
-            base[p_cnt] = new_u;
-            ++p_cnt;
-            pinned0[static_cast<size_t>(nb)] = static_cast<uint8_t>(p_cnt);
-        } else {
+        const bool do_pin_new = pin_new_u && p_cnt < M0;
+        const int32_t new_p_cnt = do_pin_new ? (p_cnt + 1) : p_cnt;
+        if (!do_pin_new) {
             float s_u = eval_sim_to_node(new_u, tmp_lo, tmp_hi, gs, b_nb);
             scored.emplace_back(std::isfinite(s_u) ? s_u : -FLT_MAX, new_u);
         }
 
-        const int32_t budget = M0 - p_cnt;
+        const int32_t budget = M0 - new_p_cnt;
         if (budget > 0) {
             std::sort(scored.begin(), scored.end(), [](const ScoreIdx& a, const ScoreIdx& b) {
                 return is_better_candidate(a, b);
             });
             select_neighbors_heuristic(scored, budget, pruned, tmp_lo, tmp_hi);
+        }
+
+        // All throwing allocations succeeded; apply node mutations noexcept!
+        if (do_pin_new) {
+            base[p_cnt] = new_u;
+            pinned0.mutable_data()[static_cast<size_t>(nb)] = static_cast<uint8_t>(new_p_cnt);
+        }
+        bool added_unpinned = false;
+        if (budget > 0) {
             const int32_t k = std::min<int32_t>(static_cast<int32_t>(pruned.size()), budget);
-            for (int32_t i = 0; i < k; ++i) base[p_cnt + i] = pruned[static_cast<size_t>(i)];
-            d_ptr[static_cast<size_t>(nb)] = static_cast<uint8_t>(p_cnt + k);
+            for (int32_t i = 0; i < k; ++i) {
+                base[new_p_cnt + i] = pruned[static_cast<size_t>(i)];
+                if (pruned[static_cast<size_t>(i)] == new_u) added_unpinned = true;
+            }
+            d_ptr[static_cast<size_t>(nb)] = static_cast<uint8_t>(new_p_cnt + k);
         } else {
             d_ptr[static_cast<size_t>(nb)] = static_cast<uint8_t>(M0);
         }
+        return pin_new_u ? do_pin_new : added_unpinned;
     }
 
     // Connects `u` bidirectionally on `lvl` with Proposition 2(b)(ii) parent-child tree protection on `lvl == 0`!
@@ -1052,7 +1273,8 @@ private:
         int32_t total_bound,
         VisitedTagTable& vis,
         int8_t* tmp_lo,
-        int8_t* tmp_hi
+        int8_t* tmp_hi,
+        HnswTxnLog* txn
     ) {
         std::vector<ScoreIdx> scored;
         std::vector<int32_t> pruned;
@@ -1083,7 +1305,9 @@ private:
                 // Node 0 is always the initial root of the spanning tree even before its first child links
                 if (deg0[static_cast<size_t>(cand_nb)] == 0 && cand_nb != 0) return false;
                 if (pinned0[static_cast<size_t>(cand_nb)] >= max_pin) return false;
-                insert_or_prune_layer0_locked(cand_nb, u, true, tmp_lo, tmp_hi, scored, pruned);
+                if (!insert_or_prune_layer0_locked(cand_nb, u, true, tmp_lo, tmp_hi, scored, pruned, txn)) {
+                    return false;
+                }
                 pinned_parent = cand_nb;
                 return true;
             };
@@ -1122,16 +1346,17 @@ private:
             }
 
             // 3. Pin `u -> pinned_parent` at slot 0 of `u`'s Layer-0 outgoing list!
+            //    (`u` is freshly inserted with `pinned0[u] == 0 < M0`, so pinning is guaranteed.)
             if (pinned_parent >= 0) {
                 std::lock_guard<std::mutex> lk(node_locks_[static_cast<size_t>(u) & (kLockStripes - 1)]);
-                insert_or_prune_layer0_locked(u, pinned_parent, true, tmp_lo, tmp_hi, scored, pruned);
+                (void)insert_or_prune_layer0_locked(u, pinned_parent, true, tmp_lo, tmp_hi, scored, pruned, txn);
             }
 
             // 4. Add unpinned reverse edges `nb -> u` for remaining heuristic neighbors
             for (int32_t nb : selected) {
                 if (nb == u || nb == pinned_parent || nb < 0) continue;
                 std::lock_guard<std::mutex> lk(node_locks_[static_cast<size_t>(nb) & (kLockStripes - 1)]);
-                insert_or_prune_layer0_locked(nb, u, false, tmp_lo, tmp_hi, scored, pruned);
+                insert_or_prune_layer0_locked(nb, u, false, tmp_lo, tmp_hi, scored, pruned, txn);
             }
             return;
         }
@@ -1150,6 +1375,9 @@ private:
             bool exists = false;
             for (int32_t x : vec) if (x == u) { exists = true; break; }
             if (exists) continue;
+            if (txn && nb < txn->base_id) {
+                txn->snapshot_upper(nb, lvl, vec);
+            }
             if (static_cast<int32_t>(vec.size()) < M) {
                 vec.push_back(u);
                 continue;
@@ -1168,21 +1396,23 @@ private:
                 return is_better_candidate(a, b);
             });
             select_neighbors_heuristic(scored, M, pruned, tmp_lo, tmp_hi);
-            vec = pruned;
+            vec = std::move(pruned);
         }
     }
 
-    void insert_encoded_range_unlocked(int32_t base_id, int32_t N, uint32_t seed, int32_t n_threads) {
+    void insert_encoded_range_unlocked(
+        int32_t base_id, int32_t N, uint32_t seed, int32_t n_threads, HnswTxnLog* txn = nullptr
+    ) {
         const int32_t new_total = base_id + N;
         const int32_t half = plan.eff_dim >> 1;
 
         for (int32_t i = 0; i < N; ++i) {
             const int32_t id = base_id + i;
             uint64_t h = splitmix64((static_cast<uint64_t>(seed) << 32) ^ static_cast<uint64_t>(static_cast<uint32_t>(id)));
-            int32_t lvl = std::min<int32_t>(16, static_cast<int32_t>(-std::log(u01_from_u64(h)) * mult_l));
+            int32_t lvl = std::min<int32_t>(kBuildMaxHnswLevel, static_cast<int32_t>(-std::log(u01_from_u64(h)) * mult_l));
             node_levels.mutable_data()[static_cast<size_t>(id)] = lvl;
             deg0.mutable_data()[static_cast<size_t>(id)] = 0u;
-            pinned0[static_cast<size_t>(id)] = 0u;
+            pinned0.mutable_data()[static_cast<size_t>(id)] = 0u;
             if (lvl > 0) {
                 upper_adj[static_cast<size_t>(id)].assign(static_cast<size_t>(lvl), std::vector<int32_t>{});
             } else {
@@ -1244,7 +1474,7 @@ private:
             for (int32_t l = 0; l <= top_l; ++l) {
                 connect_bidirectional(
                     id, layer_cands[static_cast<size_t>(l)], layer_selected[static_cast<size_t>(l)],
-                    l, new_total, vis, t_lo, t_hi
+                    l, new_total, vis, t_lo, t_hi, txn
                 );
             }
 
@@ -1425,8 +1655,55 @@ private:
         return open_svdb3(path, as_mmap, verify_crc);
     }
 
+    void swap_state_unlocked(HnswIndex& other) noexcept {
+        using std::swap;
+        swap(plan, other.plan);
+        swap(metric, other.metric);
+        swap(flags, other.flags);
+        swap(M, other.M);
+        swap(M0, other.M0);
+        swap(ef_construction, other.ef_construction);
+        swap(mips_norm_scale, other.mips_norm_scale);
+        swap(mult_l, other.mult_l);
+        swap(ntotal, other.ntotal);
+        swap(capacity, other.capacity);
+        swap(enter_node, other.enter_node);
+        swap(max_level, other.max_level);
+        swap(is_readonly_view, other.is_readonly_view);
+        swap(is_upper_csr_flat, other.is_upper_csr_flat);
+        swap(mu_pole, other.mu_pole);
+        swap(packed4, other.packed4);
+        swap(alpha4, other.alpha4);
+        swap(beta_apl, other.beta_apl);
+        swap(node_levels, other.node_levels);
+        swap(deg0, other.deg0);
+        swap(adj0, other.adj0);
+        swap(e8_codes, other.e8_codes);
+        swap(e8_alpha, other.e8_alpha);
+        swap(fp16_all, other.fp16_all);
+        swap(ext_ids, other.ext_ids);
+        swap(deleted_bits, other.deleted_bits);
+        swap(csr_upper_offsets, other.csr_upper_offsets);
+        swap(csr_upper_flat, other.csr_upper_flat);
+        swap(upper_adj, other.upper_adj);
+        swap(pinned0, other.pinned0);
+        swap(mmap_owner, other.mmap_owner);
+        swap(has_valid_pinned0_, other.has_valid_pinned0_);
+        swap(mips_max_norm_, other.mips_max_norm_);
+    }
+
     Status open_svdb3(const char* path, bool as_mmap, bool verify_crc) {
+        // Hold WriteLock across the entire load+swap so concurrent add/remove operations
+        // remain strictly linearizable (zero lost writes) while keeping strong error safety.
         WriteLock lk(rw_mtx_);
+        HnswIndex tmp;
+        Status st = tmp.open_svdb3_fresh(path, as_mmap, verify_crc);
+        if (st != Status::kOk) return st;
+        swap_state_unlocked(tmp);
+        return Status::kOk;
+    }
+
+    Status open_svdb3_fresh(const char* path, bool as_mmap, bool verify_crc) {
         Svdb3Reader rdr;
         Status st = rdr.open(path, "SVDB3HNS", verify_crc);
         if (st != Status::kOk) return st;
@@ -1437,7 +1714,7 @@ private:
             return Status::kErrCorrupt;
         }
         if ((h.ntotal == 0 && (h.param4 != -1 || h.param5 != -1)) ||
-            (h.ntotal > 0 && (h.param4 < 0 || h.param4 >= h.ntotal || h.param5 < 0 || h.param5 > 32))) {
+            (h.ntotal > 0 && (h.param4 < 0 || h.param4 >= h.ntotal || h.param5 < 0 || h.param5 > kLoadMaxHnswLevel))) {
             return Status::kErrCorrupt;
         }
 
@@ -1509,19 +1786,12 @@ private:
                 clear_unlocked(); return Status::kErrCorrupt;
             }
             const uint8_t* pinned0_check = nullptr;
-            if (const Svdb3Section* psec = rdr.find_section(kSecPinned0)) {
-                if (psec->elem_bytes != sizeof(uint8_t) || psec->elem_count != nt) {
+            if (rdr.find_section(kSecPinned0) != nullptr) {
+                if (rdr.load_store(kSecPinned0, pinned0, as_mmap, true, nt) != Status::kOk) {
                     clear_unlocked(); return Status::kErrCorrupt;
                 }
-                if (!as_mmap) {
-                    if (rdr.load_vec(kSecPinned0, pinned0, true, nt) != Status::kOk) {
-                        clear_unlocked(); return Status::kErrCorrupt;
-                    }
-                    has_valid_pinned0_ = true;
-                    pinned0_check = pinned0.data();
-                } else {
-                    pinned0_check = rdr.mmap_region->data() + psec->offset;
-                }
+                has_valid_pinned0_ = true;
+                pinned0_check = pinned0.data();
             }
             if (use_apl() && rdr.load_store(kSecBetaApl, beta_apl, as_mmap, true, nt) != Status::kOk) {
                 clear_unlocked(); return Status::kErrCorrupt;
@@ -1606,9 +1876,17 @@ private:
         return Status::kOk;
     }
 
-    // Seamless backward-compatible loader for legacy `SVDBHNS2` files
+    // Seamless backward-compatible loader for legacy `SVDBHNS2` files (linearizable & transactional!)
     Status load_legacy_v2(const char* path) {
         WriteLock lk(rw_mtx_);
+        HnswIndex tmp;
+        Status st = tmp.load_legacy_v2_fresh(path);
+        if (st != Status::kOk) return st;
+        swap_state_unlocked(tmp);
+        return Status::kOk;
+    }
+
+    Status load_legacy_v2_fresh(const char* path) {
         std::FILE* fp = std::fopen(path, "rb");
         if (!fp) return Status::kErrIo;
         const int64_t fsz = file_size_64(fp);
@@ -1628,7 +1906,7 @@ private:
             std::fclose(fp);
             return Status::kErrCorrupt;
         }
-        if ((nt == 0 && (ep != -1 || ml != -1)) || (nt > 0 && (ep < 0 || ep >= nt || ml < 0 || ml > 32))) {
+        if ((nt == 0 && (ep != -1 || ml != -1)) || (nt > 0 && (ep < 0 || ep >= nt || ml < 0 || ml > kLoadMaxHnswLevel))) {
             std::fclose(fp);
             return Status::kErrCorrupt;
         }
@@ -1675,7 +1953,7 @@ private:
         }
         for (int32_t i = 0; ok && i < nt; ++i) {
             int32_t lv = node_levels[static_cast<size_t>(i)];
-            if (lv < 0 || lv > 32) { ok = false; break; }
+            if (lv < 0 || lv > kLoadMaxHnswLevel) { ok = false; break; }
             if (lv > 0) {
                 upper_adj[static_cast<size_t>(i)].resize(static_cast<size_t>(lv));
                 for (int32_t l = 1; ok && l <= lv; ++l) {

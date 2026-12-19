@@ -1,0 +1,160 @@
+name: DOT Spherical VecDB CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-gcc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build & test dependencies
+        run: |
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          python3 -m pip install -e ".[dev,vectordbbench]" --no-build-isolation
+      - name: Verify C99 public header pedantic compliance
+        run: |
+          printf '#include "dot_sph/c_api.h"\nint main(void){return (int)DOT_SPH_OK;}\n' > /tmp/c99_chk.c
+          cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c /tmp/c99_chk.c -o /tmp/c99_chk.o
+      - name: Verify zero AVX2/POPCNT ISA leakage in baseline objects
+        run: |
+          g++ -std=c++17 -O3 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -Iinclude -DDOT_SPH_BUILDING_DLL=1 -DDOT_SPH_RUNTIME_DISPATCH=1 -c src/c_api.cpp -o /tmp/c_api.o
+          g++ -std=c++17 -O3 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -Iinclude -DDOT_SPH_BUILDING_DLL=1 -DDOT_SPH_RUNTIME_DISPATCH=1 -c src/simd_dispatch.cpp -o /tmp/simd_dispatch.o
+          test "$(objdump -d /tmp/c_api.o | grep -c '%ymm' || true)" -eq 0
+          test "$(objdump -d /tmp/simd_dispatch.o | grep -c '%ymm' || true)" -eq 0
+          test "$(objdump -d /tmp/c_api.o | grep -c 'popcnt' || true)" -eq 0
+      - name: Build & test runtime SIMD, DOT_SPH_FORCE_PORTABLE=1, and compile-time portable (assertions enabled)
+        run: |
+          make CXX=g++ all cpp-test
+          DOT_SPH_FORCE_PORTABLE=1 python3 -W error tests/test_smoke.py
+          python3 -W error tests/test_smoke.py
+          python3 -W error tests/test_leaderboard_adapters.py
+          make CXX=g++ portable
+          python3 -W error tests/test_smoke.py
+      - name: CMake build & ctest (default + SPH_PORTABLE=ON)
+        run: |
+          cmake -S . -B /tmp/build_rt -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/build_rt -j
+          ctest --test-dir /tmp/build_rt --output-on-failure
+          cmake -S . -B /tmp/build_port -DCMAKE_BUILD_TYPE=Release -DSPH_PORTABLE=ON
+          cmake --build /tmp/build_port -j
+          ctest --test-dir /tmp/build_port --output-on-failure
+      - name: Clean-room py3-none wheel -> full tests + separate -O runtime smoke
+        run: |
+          make clean
+          python3 -m pip wheel --no-deps --no-build-isolation -w /tmp/wheels .
+          ls /tmp/wheels/dot_spherical_vecdb-*-py3-none-*.whl
+          python3 -m pip install --no-deps --target /tmp/clean_site /tmp/wheels/dot_spherical_vecdb-*-py3-none-*.whl
+          cp -R tests /tmp/clean_tests
+          cd /tmp && PYTHONPATH=/tmp/clean_site python3 -W error /tmp/clean_tests/test_smoke.py
+          cd /tmp && PYTHONPATH=/tmp/clean_site python3 -W error /tmp/clean_tests/test_leaderboard_adapters.py
+          cd /tmp && PYTHONPATH=/tmp/clean_site python3 -O -W error -c "import numpy as np, spherical_index as si, integrations.sisap.run_sisap, integrations.ann_benchmarks.module, integrations.vibe.module, integrations.vectordbbench.dot_spherical_client; ix = si.SphericalIndex(dim=32); ix.add(np.ones((4, 32), dtype=np.float32)); ids, sc = ix.search(np.ones(32, dtype=np.float32), top_k=2); assert_free = (len(ids) == 2); raise SystemExit(0 if assert_free else 1)"
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build & test dependencies
+        run: |
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          python3 -m pip install -e ".[dev,vectordbbench]" --no-build-isolation
+      - name: Verify zero sdot leakage in ARM64 Linux baseline objects
+        run: |
+          g++ -std=c++17 -O3 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -Iinclude -DDOT_SPH_BUILDING_DLL=1 -DDOT_SPH_RUNTIME_DISPATCH=1 -c src/c_api.cpp -o /tmp/c_api.o
+          g++ -std=c++17 -O3 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -Iinclude -DDOT_SPH_BUILDING_DLL=1 -DDOT_SPH_RUNTIME_DISPATCH=1 -c src/simd_dispatch.cpp -o /tmp/simd_dispatch.o
+          test "$(objdump -d /tmp/c_api.o | grep -c 'sdot' || true)" -eq 0
+          test "$(objdump -d /tmp/simd_dispatch.o | grep -c 'sdot' || true)" -eq 0
+      - name: Build & test ARM64 Linux runtime HWCAP dispatch, sanitizers, and Python suites
+        run: |
+          make CXX=g++ all cpp-test asan tsan
+          DOT_SPH_FORCE_PORTABLE=1 python3 -W error tests/test_smoke.py
+          python3 -W error tests/test_smoke.py
+          python3 -W error tests/test_leaderboard_adapters.py
+      - name: Clean-room ARM64 Linux wheel import & -O runtime smoke
+        run: |
+          make clean
+          python3 -m pip wheel --no-deps --no-build-isolation -w /tmp/wheels .
+          ls /tmp/wheels/dot_spherical_vecdb-*-py3-none-*.whl
+          python3 -m pip install --no-deps --target /tmp/clean_site /tmp/wheels/dot_spherical_vecdb-*-py3-none-*.whl
+          cd /tmp && PYTHONPATH=/tmp/clean_site python3 -O -W error -c "import spherical_index as si, integrations.sisap.run_sisap; print(si.__version__, si._LIB.dot_sph_backend_name().decode())"
+
+  linux-sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Clang ASan + UBSan (strict -fno-sanitize-recover=all)
+        run: make CXX=clang++ asan
+      - name: Run Clang TSan
+        run: make CXX=clang++ tsan
+      - name: Run GCC TSan
+        run: make CXX=g++ tsan
+      - name: Run libFuzzer SVDB3 loader smoke (15s)
+        run: make CXX=clang++ fuzz
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build & test dependencies
+        run: |
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          python3 -m pip install -e ".[dev,vectordbbench]" --no-build-isolation
+      - name: Verify zero sdot leakage in ARM64 baseline object
+        run: |
+          c++ -std=c++17 -O3 -fPIC -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -Iinclude -DDOT_SPH_BUILDING_DLL=1 -DDOT_SPH_RUNTIME_DISPATCH=1 -c src/c_api.cpp -o /tmp/c_api.o
+          test "$(otool -tV /tmp/c_api.o | grep -c 'sdot' || true)" -eq 0
+      - name: Run C++ core, ASan+UBSan, TSan, and Python suites (assertions enabled)
+        run: |
+          make all cpp-test asan tsan
+          DOT_SPH_FORCE_PORTABLE=1 python3 -W error tests/test_smoke.py
+          python3 -W error tests/test_smoke.py
+          python3 -W error tests/test_leaderboard_adapters.py
+      - name: Build py3-none macOS wheel & verify clean-room import + -O runtime smoke
+        run: |
+          make clean
+          python3 -m pip wheel --no-deps --no-build-isolation -w /tmp/wheels .
+          ls /tmp/wheels/dot_spherical_vecdb-*-py3-none-*.whl
+          python3 -m pip install --no-deps --target /tmp/clean_site /tmp/wheels/dot_spherical_vecdb-*-py3-none-*.whl
+          cd /tmp && PYTHONPATH=/tmp/clean_site python3 -O -W error -c "import spherical_index as si, integrations.sisap.run_sisap; print(si.__version__, si._LIB.dot_sph_backend_name().decode())"
+
+  windows-msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build CMake C++17 engine & tests
+        run: |
+          cmake -S . -B build_win
+          cmake --build build_win --config Release
+          ctest --test-dir build_win -C Release --output-on-failure
+      - name: Build py3-none Windows wheel & run clean-room tests (assertions enabled)
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue libsph_vecdb_neon.dll
+          python -m pip install --upgrade pip "setuptools>=77" wheel numpy pyyaml pytest pydantic click h5py
+          python -m pip wheel --no-deps --no-build-isolation -w wheels .
+          $whl = (Get-ChildItem wheels\dot_spherical_vecdb-*-py3-none-*.whl | Select-Object -First 1).FullName
+          if (-not $whl) { throw "Missing py3-none wheel!" }
+          python -m pip install --no-deps --force-reinstall $whl
+          $wt = Join-Path $env:TEMP "win_wheel_test"
+          New-Item -ItemType Directory -Force -Path (Join-Path $wt "tests") | Out-Null
+          Copy-Item tests\test_smoke.py, tests\test_leaderboard_adapters.py (Join-Path $wt "tests")
+          Push-Location $wt
+          python -W error tests\test_smoke.py
+          python -W error tests\test_leaderboard_adapters.py
+          python -O -W error -c "import spherical_index as si, integrations.sisap.run_sisap, integrations.ann_benchmarks.module, integrations.vibe.module, integrations.vectordbbench.dot_spherical_client; print(si.__version__, si._LIB.dot_sph_backend_name().decode())"
+          Pop-Location

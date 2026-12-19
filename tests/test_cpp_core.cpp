@@ -27,9 +27,42 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+  #include <process.h>
+#else
+  #include <unistd.h>
+#endif
+
+// Isolated global `operator new/delete` OOM fault-injection hooks (tests/test_oom_allocator.cpp).
+// Kept in a separate TU so GCC 12-14 (-O3 -Werror) never triggers -Wmismatched-new-delete.
+namespace dot_sph_test {
+void oom_set_fail_after(int64_t n) noexcept;
+void oom_reset() noexcept;
+bool oom_injector_enabled() noexcept;
+} // namespace dot_sph_test
+
+static std::string test_tmp_path(const char* name) {
+#if defined(_WIN32)
+    const char* dir = std::getenv("TEMP");
+    if (!dir || !dir[0]) dir = std::getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    const uint64_t pid = static_cast<uint64_t>(::_getpid());
+    std::string base(dir);
+    if (!base.empty() && base.back() != '\\' && base.back() != '/') base.push_back('\\');
+#else
+    const char* dir = std::getenv("TMPDIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    const uint64_t pid = static_cast<uint64_t>(::getpid());
+    std::string base(dir);
+    if (!base.empty() && base.back() != '/') base.push_back('/');
+#endif
+    return base + "dot_sph_test_" + std::to_string(pid) + "_" + name;
+}
 
 using namespace dot_sph;
 
@@ -283,7 +316,7 @@ static void test_codec_e8_and_mips_extreme_scales() {
 }
 
 static void test_svdb3_mmap_crc_and_oom_guard() {
-    const std::string path = "/tmp/test_svdb3_core_gate.svdb";
+    const std::string path = test_tmp_path("core_gate.svdb");
     std::vector<uint8_t> sec_a(384, 0x5Au);
     std::vector<int64_t> sec_b = {1001, 1002, 1003, 1004};
 
@@ -404,7 +437,7 @@ static void test_flat_engine_complete() {
     for (int32_t k = 0; k < top_k; ++k) CHECK_TRUE(after_ids[k] != killed, "Deleted ID leaked in FlatIndex!");
 
     // 3. Save -> zero-copy `view_mmap` -> verify read-only guard & exact search parity
-    const std::string p = "/tmp/test_svdb3_flat_engine.svdb";
+    const std::string p = test_tmp_path("flat_engine.svdb");
     CHECK_TRUE(idx.save(p.c_str()) == Status::kOk, "FlatIndex::save");
     FlatIndex mm;
     CHECK_TRUE(mm.view_mmap(p.c_str(), true) == Status::kOk, "FlatIndex::view_mmap");
@@ -490,7 +523,7 @@ static void test_ivf_engine_complete() {
     }
 
     // 4. Save -> zero-copy `view_mmap` + `load` -> dynamic append!
-    const std::string p = "/tmp/test_svdb3_ivf_engine.svdb";
+    const std::string p = test_tmp_path("ivf_engine.svdb");
     CHECK_TRUE(ivf.save(p.c_str()) == Status::kOk, "IvfIndex::save");
     IvfIndex ivf_mm;
     CHECK_TRUE(ivf_mm.view_mmap(p.c_str(), true) == Status::kOk, "IvfIndex::view_mmap");
@@ -547,7 +580,7 @@ static void test_hnsw_engine_and_prop2b_reachability() {
     CHECK_TRUE(b_ids[0] == 1234 && b_ids[5] != -1 && b_ids[6] == -1, "HNSW narrow selectivity fallback failed");
 
     // Save -> zero-copy `view_mmap` -> verify 100% reachability & search parity!
-    const std::string p = "/tmp/test_svdb3_hnsw_engine.svdb";
+    const std::string p = test_tmp_path("hnsw_engine.svdb");
     CHECK_TRUE(hnsw.save(p.c_str()) == Status::kOk, "HnswIndex::save");
     HnswIndex hnsw_mm;
     CHECK_TRUE(hnsw_mm.view_mmap(p.c_str(), true) == Status::kOk, "HnswIndex::view_mmap");
@@ -805,10 +838,14 @@ static void test_redteam_audit_regressions() {
         std::vector<float> X12(12 * dh, 0.0f);
         for (int i = 0; i < 12; ++i) make_cone_vec(X12.data() + i * dh, 0.98f);
 
-        const char* p_full   = "/tmp/dot_sph_rt_hnsw_full.svdb3";
-        const char* p_nopin  = "/tmp/dot_sph_rt_hnsw_nopin.svdb3";
-        const char* p_nomu   = "/tmp/dot_sph_rt_hnsw_nomu.svdb3";
-        const char* p_badub  = "/tmp/dot_sph_rt_hnsw_badub.svdb3";
+        const std::string p_full_s  = test_tmp_path("rt_hnsw_full.svdb3");
+        const std::string p_nopin_s = test_tmp_path("rt_hnsw_nopin.svdb3");
+        const std::string p_nomu_s  = test_tmp_path("rt_hnsw_nomu.svdb3");
+        const std::string p_badub_s = test_tmp_path("rt_hnsw_badub.svdb3");
+        const char* p_full   = p_full_s.c_str();
+        const char* p_nopin  = p_nopin_s.c_str();
+        const char* p_nomu   = p_nomu_s.c_str();
+        const char* p_badub  = p_badub_s.c_str();
         const char kMagHnsw[8] = {'S','V','D','B','3','H','N','S'};
 
         HnswIndex h1;
@@ -860,7 +897,8 @@ static void test_redteam_audit_regressions() {
         std::vector<float> Xs(static_cast<size_t>(ns) * ds);
         for (float& v : Xs) v = rand_normal_approx(st);
 
-        const char* p_seed = "/tmp/dot_sph_rt_hnsw_seed42.svdb3";
+        const std::string p_seed_s = test_tmp_path("rt_hnsw_seed42.svdb3");
+        const char* p_seed = p_seed_s.c_str();
         HnswIndex hs;
         CHECK_TRUE(hs.init(ds, 16, 48, Metric::kCosine, 0u /* use_apl=false! */, 42u) == Status::kOk, "hs init seed=42");
         CHECK_TRUE(hs.add_raw(Xs.data(), nullptr, ns, 2) == Status::kOk, "hs add");
@@ -898,7 +936,8 @@ static void test_redteam_audit_regressions() {
 
     // 7. [Pub-P0-4]: 72-byte SVDB3IVF OOM/DoS bomb (ntotal=0, n_sections=0, param1=2000000000)
     {
-        const char* p_oom = "/tmp/dot_sph_rt_ivf_oom72.svdb3";
+        const std::string p_oom_s = test_tmp_path("rt_ivf_oom72.svdb3");
+        const char* p_oom = p_oom_s.c_str();
         const char kMagIvf[8] = {'S','V','D','B','3','I','V','F'};
         Svdb3Header hdr{};
         std::memcpy(hdr.magic, kMagIvf, 8);
@@ -1029,10 +1068,14 @@ static void test_deep_boundary_and_edge_effects() {
         CHECK_TRUE(f_nan.set_apl_pole(bad_signs.data(), 32) == Status::kErrInvalidArg, "[Edge-3] NaN APL pole rejected");
 
         // Empty ntotal == 0 save -> load & view_mmap -> search -> add_raw across Flat, IVF (untrained & trained-empty), HNSW
-        const char* p_ef = "/tmp/dot_sph_edge_empty_flt.svdb3";
-        const char* p_ei = "/tmp/dot_sph_edge_empty_ivf.svdb3";
-        const char* p_et = "/tmp/dot_sph_edge_train_ivf.svdb3";
-        const char* p_eh = "/tmp/dot_sph_edge_empty_hns.svdb3";
+        const std::string p_ef_s = test_tmp_path("edge_empty_flt.svdb3");
+        const std::string p_ei_s = test_tmp_path("edge_empty_ivf.svdb3");
+        const std::string p_et_s = test_tmp_path("edge_train_ivf.svdb3");
+        const std::string p_eh_s = test_tmp_path("edge_empty_hns.svdb3");
+        const char* p_ef = p_ef_s.c_str();
+        const char* p_ei = p_ei_s.c_str();
+        const char* p_et = p_et_s.c_str();
+        const char* p_eh = p_eh_s.c_str();
         std::vector<float> X8(8 * 32, 0.25f);
         for (int i = 0; i < 8; ++i) X8[static_cast<size_t>(i) * 32 + i] = 1.0f;
 
@@ -1062,10 +1105,14 @@ static void test_deep_boundary_and_edge_effects() {
         std::remove(p_ef); std::remove(p_ei); std::remove(p_et); std::remove(p_eh);
 
         // Crafted duplicate section tag, NaN mu_pole, duplicate csr_ids, and HNSW adj0 self-loop
-        const char* p_dup  = "/tmp/dot_sph_edge_dup_sec.svdb3";
-        const char* p_nanm = "/tmp/dot_sph_edge_nan_mu.svdb3";
-        const char* p_dupi = "/tmp/dot_sph_edge_dup_csrid.svdb3";
-        const char* p_loop = "/tmp/dot_sph_edge_self_loop.svdb3";
+        const std::string p_dup_s  = test_tmp_path("edge_dup_sec.svdb3");
+        const std::string p_nanm_s = test_tmp_path("edge_nan_mu.svdb3");
+        const std::string p_dupi_s = test_tmp_path("edge_dup_csrid.svdb3");
+        const std::string p_loop_s = test_tmp_path("edge_self_loop.svdb3");
+        const char* p_dup  = p_dup_s.c_str();
+        const char* p_nanm = p_nanm_s.c_str();
+        const char* p_dupi = p_dupi_s.c_str();
+        const char* p_loop = p_loop_s.c_str();
 
         {
             Svdb3Header hdr{};
@@ -1247,8 +1294,10 @@ static void test_neon_deep_audit_regressions() {
             std::fclose(fp);
         };
 
-        const char* p_bad_d = "/tmp/dot_sph_neon_hns2_11680.bin";
-        const char* p_apl0  = "/tmp/dot_sph_neon_hns2_apl.bin";
+        const std::string p_bad_d_s = test_tmp_path("neon_hns2_11680.bin");
+        const std::string p_apl0_s  = test_tmp_path("neon_hns2_apl.bin");
+        const char* p_bad_d = p_bad_d_s.c_str();
+        const char* p_apl0  = p_apl0_s.c_str();
         write_legacy_hns2(p_bad_d, 11680, 0, 0u);
         HnswIndex hb;
         CHECK_TRUE(hb.load(p_bad_d) == Status::kErrCorrupt && hb.plan.eff_dim == 0,
@@ -1314,9 +1363,12 @@ static void test_neon_deep_audit_regressions() {
         CHECK_TRUE(h.init(D, 4, 24, Metric::kCosine, kFlagUseApl, 123u) == Status::kOk, "h init");
         CHECK_TRUE(h.add_raw(X.data(), nullptr, N, 2) == Status::kOk && h.max_level >= 1, "h built with upper layer");
 
-        const char* p_orig = "/tmp/dot_sph_neon_hns_orig.svdbhnsw";
-        const char* p_uloop = "/tmp/dot_sph_neon_hns_uloop.svdbhnsw";
-        const char* p_badp0 = "/tmp/dot_sph_neon_hns_badp0.svdbhnsw";
+        const std::string p_orig_s  = test_tmp_path("neon_hns_orig.svdbhnsw");
+        const std::string p_uloop_s = test_tmp_path("neon_hns_uloop.svdbhnsw");
+        const std::string p_badp0_s = test_tmp_path("neon_hns_badp0.svdbhnsw");
+        const char* p_orig  = p_orig_s.c_str();
+        const char* p_uloop = p_uloop_s.c_str();
+        const char* p_badp0 = p_badp0_s.c_str();
         CHECK_TRUE(h.save(p_orig) == Status::kOk, "save orig");
 
         // Find first node u with an upper-layer edge and patch that edge to self-loop u!
@@ -1455,17 +1507,9 @@ static void test_c7_rerank_boundary_and_metadata_abi() {
 
     // 4. C99 ABI seed & sign_mode round-trip across save -> load & view_mmap (Flat, IVF, HNSW)
     {
-        auto make_temp_path = [](const char* suffix) -> std::string {
-#if defined(_WIN32)
-            const uint64_t pid = static_cast<uint64_t>(::GetCurrentProcessId());
-#else
-            const uint64_t pid = static_cast<uint64_t>(::getpid());
-#endif
-            return "/tmp/dot_sph_" + std::to_string(pid) + "_" + suffix;
-        };
-        const std::string p_flt = make_temp_path("c7_meta_flt.svdbflt");
-        const std::string p_ivf = make_temp_path("c7_meta_ivf.svdbivf");
-        const std::string p_hns = make_temp_path("c7_meta_hns.svdbhnsw");
+        const std::string p_flt = test_tmp_path("c7_meta_flt.svdbflt");
+        const std::string p_ivf = test_tmp_path("c7_meta_ivf.svdbivf");
+        const std::string p_hns = test_tmp_path("c7_meta_hns.svdbhnsw");
         dot_sph_flat_t hf = nullptr, hfl = nullptr, hfm = nullptr;
         CHECK_TRUE(dot_sph_flat_create(D, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 42u, DOT_SPH_SIGN_NONE, &hf) == DOT_SPH_OK, "c99 flat create");
         CHECK_TRUE(dot_sph_flat_add(hf, X.data(), nullptr, 32, 1) == DOT_SPH_OK, "c99 flat add");
@@ -1505,7 +1549,7 @@ static void test_c7_rerank_boundary_and_metadata_abi() {
 }
 
 static void test_v231_orth_e8_tight_clusters() {
-    CHECK_TRUE(std::strcmp(dot_sph_version(), "2.3.1") == 0, "C99 ABI version must be 2.3.1");
+    CHECK_TRUE(std::strcmp(dot_sph_version(), "2.4.0") == 0, "C99 ABI version must be 2.4.0");
 
     auto run_tight_cluster_case = [](int32_t D) {
         uint64_t rng = 0x517CC1B727220A95ULL ^ static_cast<uint64_t>(D);
@@ -1621,6 +1665,649 @@ static void test_v231_orth_e8_tight_clusters() {
     run_tight_cluster_case(128);
     std::printf("  [PASS] v2.3.1 Gram-Schmidt Orth+E8 Tight Clusters (d=20, d=128: Flat/HNSW/IVF-Global/IVF-Local + QM==LM)\n");
 }
+
+static void test_v240_engineering_audit_hardening() {
+    // 1. [AUD-04] Runtime SIMD dispatch vs Portable bit-exact parity across all 7 kernels
+#if defined(DOT_SPH_RUNTIME_DISPATCH)
+    {
+        const SimdOps& act = active_simd_ops();
+        const SimdOps& ref = portable_simd_ops();
+        const int32_t D = 128;
+        const int32_t half = D >> 1;
+        const int32_t nb1 = D >> 3;
+        uint64_t rng = 0x240A0D04ULL;
+        std::vector<uint8_t> r0(static_cast<size_t>(half)), r1(static_cast<size_t>(half));
+        std::vector<int8_t> ql0(static_cast<size_t>(half)), qh0(static_cast<size_t>(half));
+        std::vector<int8_t> ql1(static_cast<size_t>(half)), qh1(static_cast<size_t>(half));
+        std::vector<int8_t> ql2(static_cast<size_t>(half)), qh2(static_cast<size_t>(half));
+        std::vector<int8_t> ql3(static_cast<size_t>(half)), qh3(static_cast<size_t>(half));
+        for (int32_t j = 0; j < half; ++j) {
+            rng = splitmix64(rng); r0[static_cast<size_t>(j)] = static_cast<uint8_t>(rng & 0xFFu);
+            rng = splitmix64(rng); r1[static_cast<size_t>(j)] = static_cast<uint8_t>(rng & 0xFFu);
+            ql0[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 8) & 15u];
+            qh0[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 12) & 15u];
+            ql1[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 16) & 15u];
+            qh1[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 20) & 15u];
+            ql2[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 24) & 15u];
+            qh2[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 28) & 15u];
+            ql3[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 32) & 15u];
+            qh3[static_cast<size_t>(j)] = kLloyd4LutI8[(rng >> 36) & 15u];
+        }
+        CHECK_TRUE(act.dot_sph4_i8(r0.data(), ql0.data(), qh0.data(), half) ==
+                   ref.dot_sph4_i8(r0.data(), ql0.data(), qh0.data(), half), "[AUD-04] dot_sph4_i8 parity");
+
+        int32_t a4[4] = {}, p4[4] = {};
+        act.dot_sph4_i8_4x(r0.data(), r1.data(), r0.data(), r1.data(), ql0.data(), qh0.data(), half, a4[0], a4[1], a4[2], a4[3]);
+        ref.dot_sph4_i8_4x(r0.data(), r1.data(), r0.data(), r1.data(), ql0.data(), qh0.data(), half, p4[0], p4[1], p4[2], p4[3]);
+        for (int k = 0; k < 4; ++k) CHECK_TRUE(a4[k] == p4[k], "[AUD-04] dot_sph4_i8_4x parity");
+
+        int32_t a8[2][4] = {}, p8[2][4] = {};
+        act.dot_sph4_2v_4q(r0.data(), r1.data(), ql0.data(), qh0.data(), ql1.data(), qh1.data(),
+                           ql2.data(), qh2.data(), ql3.data(), qh3.data(), half, a8);
+        ref.dot_sph4_2v_4q(r0.data(), r1.data(), ql0.data(), qh0.data(), ql1.data(), qh1.data(),
+                           ql2.data(), qh2.data(), ql3.data(), qh3.data(), half, p8);
+        for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 4; ++c)
+                CHECK_TRUE(a8[r][c] == p8[r][c], "[AUD-04] dot_sph4_2v_4q parity");
+
+        std::vector<uint8_t> b0(static_cast<size_t>(nb1)), b1(static_cast<size_t>(nb1));
+        for (int32_t j = 0; j < nb1; ++j) {
+            rng = splitmix64(rng); b0[static_cast<size_t>(j)] = static_cast<uint8_t>(rng);
+            b1[static_cast<size_t>(j)] = static_cast<uint8_t>(rng >> 8);
+        }
+        CHECK_TRUE(act.hamming_match_1bit(b0.data(), b1.data(), nb1) == ref.hamming_match_1bit(b0.data(), b1.data(), nb1),
+                   "[AUD-04] hamming_match_1bit parity");
+
+        std::vector<float> fa(static_cast<size_t>(D)), fb(static_cast<size_t>(D));
+        std::vector<uint16_t> fh(static_cast<size_t>(D));
+        for (int32_t j = 0; j < D; ++j) {
+            fa[static_cast<size_t>(j)] = rand_normal_approx(rng);
+            fb[static_cast<size_t>(j)] = rand_normal_approx(rng);
+            fh[static_cast<size_t>(j)] = f32_to_fp16_bits_clamped(fa[static_cast<size_t>(j)]);
+        }
+        CHECK_TRUE(std::fabs(act.dot_fp32(fa.data(), fb.data(), D) - ref.dot_fp32(fa.data(), fb.data(), D)) < 1e-4f,
+                   "[AUD-04] dot_fp32 parity");
+        float f4a[4] = {}, f4p[4] = {};
+        act.dot_fp32_4x(fa.data(), fb.data(), fa.data(), fb.data(), fb.data(), D, f4a[0], f4a[1], f4a[2], f4a[3]);
+        ref.dot_fp32_4x(fa.data(), fb.data(), fa.data(), fb.data(), fb.data(), D, f4p[0], f4p[1], f4p[2], f4p[3]);
+        for (int k = 0; k < 4; ++k) CHECK_TRUE(std::fabs(f4a[k] - f4p[k]) < 1e-4f, "[AUD-04] dot_fp32_4x parity");
+        CHECK_TRUE(std::fabs(act.dot_fp16_f32(fh.data(), fb.data(), D) - ref.dot_fp16_f32(fh.data(), fb.data(), D)) < 1e-4f,
+                   "[AUD-04] dot_fp16_f32 parity");
+
+        // 1b. Mask-based runtime SIMD capability predicate unit tests (ARM64 Linux HWCAP + x86_64 CPUID/XGETBV)
+        {
+            const unsigned long fphp    = detail::kArm64HwcapFphp;
+            const unsigned long asimdhp = detail::kArm64HwcapAsimdhp;
+            const unsigned long asimddp = detail::kArm64HwcapAsimddp;
+            CHECK_TRUE(!detail::arm64_linux_hwcap_supports_neon_kernel(0UL),
+                       "ARM64 HWCAP=0 must reject NEON kernel");
+            CHECK_TRUE(!detail::arm64_linux_hwcap_supports_neon_kernel(fphp | asimddp),
+                       "ARM64 HWCAP without ASIMDHP (vcvt_f32_f16) MUST reject NEON kernel!");
+            CHECK_TRUE(!detail::arm64_linux_hwcap_supports_neon_kernel(asimdhp | asimddp),
+                       "ARM64 HWCAP without FPHP must reject NEON kernel");
+            CHECK_TRUE(!detail::arm64_linux_hwcap_supports_neon_kernel(fphp | asimdhp),
+                       "ARM64 HWCAP without ASIMDDP must reject NEON kernel");
+            CHECK_TRUE(detail::arm64_linux_hwcap_supports_neon_kernel(fphp | asimdhp | asimddp),
+                       "ARM64 HWCAP with FPHP|ASIMDHP|ASIMDDP must accept NEON kernel");
+            CHECK_TRUE(detail::arm64_linux_hwcap_supports_neon_kernel(fphp | asimdhp | asimddp | (1UL << 3)),
+                       "ARM64 HWCAP with extra bits must accept NEON kernel");
+
+            constexpr uint32_t kFma     = (1u << 12);
+            constexpr uint32_t kPopcnt  = (1u << 23);
+            constexpr uint32_t kOsxsave = (1u << 27);
+            constexpr uint32_t kAvx     = (1u << 28);
+            constexpr uint32_t kF16c    = (1u << 29);
+            constexpr uint32_t kAllEcx1 = kFma | kPopcnt | kOsxsave | kAvx | kF16c;
+            constexpr uint32_t kAvx2    = (1u << 5);
+            CHECK_TRUE(detail::x86_cpuid_supports_avx2_kernel(7u, kAllEcx1, 0x6ULL, kAvx2),
+                       "x86_64 full AVX2+FMA+F16C+POPCNT+OSXSAVE+XCR0 must accept");
+            CHECK_TRUE(!detail::x86_cpuid_supports_avx2_kernel(6u, kAllEcx1, 0x6ULL, kAvx2),
+                       "x86_64 max_leaf < 7 must reject");
+            for (uint32_t bit : {kFma, kPopcnt, kOsxsave, kAvx, kF16c}) {
+                CHECK_TRUE(!detail::x86_cpuid_supports_avx2_kernel(7u, kAllEcx1 & ~bit, 0x6ULL, kAvx2),
+                           "x86_64 missing required ECX1 bit must reject");
+            }
+            CHECK_TRUE(!detail::x86_cpuid_supports_avx2_kernel(7u, kAllEcx1, 0x2ULL, kAvx2),
+                       "x86_64 XCR0 without YMM state must reject");
+            CHECK_TRUE(!detail::x86_cpuid_supports_avx2_kernel(7u, kAllEcx1, 0x4ULL, kAvx2),
+                       "x86_64 XCR0 without XMM state must reject");
+            CHECK_TRUE(!detail::x86_cpuid_supports_avx2_kernel(7u, kAllEcx1, 0x6ULL, 0u),
+                       "x86_64 missing EBX7 AVX2 bit must reject");
+        }
+    }
+#endif
+
+    // 2. [AUD-01] Concurrent reader (`dot_sph_flat_copy_raw_buffers`) vs writer (`dot_sph_flat_add`) ASan/TSan gate
+    {
+        const int32_t D = 64;
+        const int32_t half = D >> 1;
+        dot_sph_flat_t hf = nullptr;
+        CHECK_TRUE(dot_sph_flat_create(D, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL | DOT_SPH_FLAG_HAS_1BIT,
+                                       20261204u, DOT_SPH_SIGN_SPLITMIX64, &hf) == DOT_SPH_OK, "[AUD-01] flat create");
+        std::atomic<bool> done{false};
+        std::atomic<int32_t> readers_ready{0};
+        std::atomic<int64_t> snapshots_ok{0};
+
+        auto reader_fn = [&]() {
+            int32_t cap = 64;
+            std::vector<uint8_t> p4(static_cast<size_t>(cap) * half);
+            std::vector<uint16_t> a4(static_cast<size_t>(cap));
+            std::vector<uint16_t> b4(static_cast<size_t>(cap));
+            std::vector<uint8_t> p1(static_cast<size_t>(cap) * (D >> 3));
+            std::vector<uint16_t> a1(static_cast<size_t>(cap));
+            readers_ready.fetch_add(1, std::memory_order_release);
+            while (!done.load(std::memory_order_acquire)) {
+                int32_t actual_n = 0;
+                dot_sph_status_t st = dot_sph_flat_copy_raw_buffers(
+                    hf, p4.data(), a4.data(), b4.data(), p1.data(), a1.data(), cap, &actual_n
+                );
+                if (st == DOT_SPH_OK) {
+                    if (actual_n > 0) {
+                        for (int32_t i = 0; i < actual_n; i += std::max<int32_t>(1, actual_n / 16)) {
+                            float af = fp16_bits_to_f32(a4[static_cast<size_t>(i)]);
+                            CHECK_TRUE(std::isfinite(af) && af > 0.0f, "[AUD-01] snapshot alpha4 must be finite > 0");
+                        }
+                        snapshots_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (actual_n > cap) {
+                    cap = actual_n + 64;
+                    p4.resize(static_cast<size_t>(cap) * half);
+                    a4.resize(static_cast<size_t>(cap));
+                    b4.resize(static_cast<size_t>(cap));
+                    p1.resize(static_cast<size_t>(cap) * (D >> 3));
+                    a1.resize(static_cast<size_t>(cap));
+                } else {
+                    CHECK_TRUE(false, "[AUD-01] unexpected status in copy_raw_buffers");
+                }
+            }
+        };
+
+        std::thread r1(reader_fn), r2(reader_fn);
+        while (readers_ready.load(std::memory_order_acquire) < 2) {
+            std::this_thread::yield();
+        }
+        uint64_t rng = 0xA0D01ULL;
+        const int32_t batch = 16;
+        std::vector<float> xb(static_cast<size_t>(batch) * D);
+        for (int32_t it = 0; it < 120; ++it) {
+            for (int32_t k = 0; k < batch * D; ++k) xb[static_cast<size_t>(k)] = rand_normal_approx(rng);
+            CHECK_TRUE(dot_sph_flat_add(hf, xb.data(), nullptr, batch, 1) == DOT_SPH_OK, "[AUD-01] concurrent flat add");
+        }
+        while (snapshots_ok.load(std::memory_order_relaxed) < 2) {
+            std::this_thread::yield();
+        }
+        done.store(true, std::memory_order_release);
+        r1.join();
+        r2.join();
+        CHECK_TRUE(dot_sph_flat_ntotal(hf) == 120 * batch && snapshots_ok.load() >= 2, "[AUD-01] concurrent snapshots verified");
+        dot_sph_flat_destroy(hf);
+    }
+
+    // 3. [AUD-08] Explicit D x D operator matrix verification: M^T M = I and 1-block Q_D = P_D D_s (NOT D_s P_D D_s)
+    {
+        const int32_t test_dims[] = {32, 64, 96, 160};
+        for (int32_t D : test_dims) {
+            PaleyPlan p_none, p_sf;
+            CHECK_TRUE(p_none.init(D, 20261204u, SignMode::kNone), "[AUD-08] plan none");
+            CHECK_TRUE(p_sf.init(D, 20261204u, SignMode::kSplitMix64), "[AUD-08] plan sf");
+            std::vector<float> M_none(static_cast<size_t>(D) * D, 0.0f);
+            std::vector<float> M_sf(static_cast<size_t>(D) * D, 0.0f);
+            std::vector<float> ej(static_cast<size_t>(D), 0.0f), y(static_cast<size_t>(D)), inv(static_cast<size_t>(D)), sc(static_cast<size_t>(D));
+
+            for (int32_t col = 0; col < D; ++col) {
+                std::fill(ej.begin(), ej.end(), 0.0f);
+                ej[static_cast<size_t>(col)] = 1.0f;
+                p_none.transform_one_with_scratch(ej.data(), y.data(), sc.data());
+                for (int32_t r = 0; r < D; ++r) M_none[static_cast<size_t>(r) * D + col] = y[static_cast<size_t>(r)];
+
+                p_sf.transform_one_with_scratch(ej.data(), y.data(), sc.data());
+                for (int32_t r = 0; r < D; ++r) M_sf[static_cast<size_t>(r) * D + col] = y[static_cast<size_t>(r)];
+
+                p_sf.inverse_one_with_scratch(y.data(), inv.data(), sc.data());
+                for (int32_t r = 0; r < D; ++r) {
+                    const float expect = (r == col) ? 1.0f : 0.0f;
+                    CHECK_TRUE(std::fabs(inv[static_cast<size_t>(r)] - expect) < 1e-5f, "[AUD-08] exact inverse Q_D^T Q_D = I");
+                }
+            }
+            // Check M_sf^T M_sf = I
+            for (int32_t i = 0; i < D; ++i) {
+                for (int32_t j = 0; j < D; ++j) {
+                    double dot = 0.0;
+                    for (int32_t r = 0; r < D; ++r) {
+                        dot += static_cast<double>(M_sf[static_cast<size_t>(r) * D + i]) *
+                               static_cast<double>(M_sf[static_cast<size_t>(r) * D + j]);
+                    }
+                    const double expect = (i == j) ? 1.0 : 0.0;
+                    CHECK_TRUE(std::fabs(dot - expect) < 1e-4, "[AUD-08] M_sf^T M_sf = I");
+                }
+            }
+            // For 1-block dims (32, 64), verify M_sf == M_none * D_s column-by-column
+            if (p_sf.blocks.size() == 1) {
+                for (int32_t r = 0; r < D; ++r) {
+                    for (int32_t col = 0; col < D; ++col) {
+                        const float expect = M_none[static_cast<size_t>(r) * D + col] * p_sf.sign_flip[static_cast<size_t>(col)];
+                        CHECK_TRUE(std::fabs(M_sf[static_cast<size_t>(r) * D + col] - expect) < 1e-5f,
+                                   "[AUD-08] 1-block Q_D == P_D D_s");
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Unified C99 API NaN/Inf strict rejection across PaleyPlan, Flat, IVF, and HNSW
+    {
+        const int32_t D = 32;
+        std::vector<float> good(static_cast<size_t>(16) * D, 1.0f);
+        std::vector<float> bad = good;
+        bad[5] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> bad_inf = good;
+        bad_inf[3] = std::numeric_limits<float>::infinity();
+        std::vector<int64_t> ids(4);
+        std::vector<float> sc(4);
+
+        dot_sph_paley_t hp = nullptr;
+        std::vector<float> ybuf(static_cast<size_t>(16) * D);
+        CHECK_TRUE(dot_sph_paley_create(D, 42u, DOT_SPH_SIGN_SPLITMIX64, &hp) == DOT_SPH_OK, "paley nan init");
+        CHECK_TRUE(dot_sph_paley_transform_batch(hp, bad.data(), 1, ybuf.data(), 1) == DOT_SPH_ERR_INVALID_ARG, "paley NaN rejected");
+        CHECK_TRUE(dot_sph_paley_inverse_one(hp, bad_inf.data(), ybuf.data()) == DOT_SPH_ERR_INVALID_ARG, "paley Inf rejected");
+        dot_sph_paley_destroy(hp);
+
+        dot_sph_flat_t hf = nullptr;
+        CHECK_TRUE(dot_sph_flat_create(D, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 42u, DOT_SPH_SIGN_SPLITMIX64, &hf) == DOT_SPH_OK, "flat nan init");
+        CHECK_TRUE(dot_sph_flat_add(hf, bad.data(), nullptr, 4, 1) == DOT_SPH_ERR_INVALID_ARG, "flat NaN add rejected");
+        CHECK_TRUE(dot_sph_flat_add(hf, good.data(), nullptr, 8, 1) == DOT_SPH_OK, "flat good add");
+        CHECK_TRUE(dot_sph_flat_search(hf, bad_inf.data(), 1, 4, 0, 0, nullptr, 0, 1, ids.data(), sc.data()) == DOT_SPH_ERR_INVALID_ARG, "flat Inf search rejected");
+        dot_sph_flat_destroy(hf);
+
+        dot_sph_ivf_t hi = nullptr;
+        CHECK_TRUE(dot_sph_ivf_create(D, 4, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 42u, DOT_SPH_SIGN_SPLITMIX64, &hi) == DOT_SPH_OK, "ivf nan init");
+        CHECK_TRUE(dot_sph_ivf_train(hi, bad.data(), 8, 4, 1) == DOT_SPH_ERR_INVALID_ARG, "ivf NaN train rejected");
+        CHECK_TRUE(dot_sph_ivf_train(hi, good.data(), 8, 4, 1) == DOT_SPH_OK, "ivf good train");
+        CHECK_TRUE(dot_sph_ivf_add(hi, bad_inf.data(), nullptr, 4, 1) == DOT_SPH_ERR_INVALID_ARG, "ivf Inf add rejected");
+        CHECK_TRUE(dot_sph_ivf_add(hi, good.data(), nullptr, 8, 1) == DOT_SPH_OK, "ivf good add");
+        CHECK_TRUE(dot_sph_ivf_search(hi, bad.data(), 1, 4, 2, 0, 0, nullptr, 0, 1, ids.data(), sc.data()) == DOT_SPH_ERR_INVALID_ARG, "ivf NaN search rejected");
+        dot_sph_ivf_destroy(hi);
+
+        dot_sph_hnsw_t hh = nullptr;
+        CHECK_TRUE(dot_sph_hnsw_create(D, 8, 32, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 42u, DOT_SPH_SIGN_SPLITMIX64, &hh) == DOT_SPH_OK, "hnsw nan init");
+        CHECK_TRUE(dot_sph_hnsw_add(hh, bad.data(), nullptr, 4, 1) == DOT_SPH_ERR_INVALID_ARG, "hnsw NaN add rejected");
+        CHECK_TRUE(dot_sph_hnsw_add(hh, good.data(), nullptr, 8, 1) == DOT_SPH_OK, "hnsw good add");
+        CHECK_TRUE(dot_sph_hnsw_search(hh, bad_inf.data(), 1, 4, 16, 0, nullptr, 0, 1, ids.data(), sc.data()) == DOT_SPH_ERR_INVALID_ARG, "hnsw Inf search rejected");
+        dot_sph_hnsw_destroy(hh);
+    }
+
+    // 5. [AUD-02 / AUD-09] Real `operator new` OOM Fault Injection across HNSW, IVF, and Flat
+    if (dot_sph_test::oom_injector_enabled()) {
+        const int32_t D = 64;
+        uint64_t rng = 0x00FA11ULL;
+        const int32_t N0 = 96, N1 = 48;
+        std::vector<float> X0(static_cast<size_t>(N0) * D), X1(static_cast<size_t>(N1) * D);
+        for (float& v : X0) v = rand_normal_approx(rng);
+        for (float& v : X1) v = rand_normal_approx(rng);
+
+        // 5a. HNSW OOM rollback across fail_after = 0..150 (reproducing AUD-02!)
+        {
+            const std::string p_hns = test_tmp_path("oom_hnsw.svdbhnsw");
+            HnswIndex hns;
+            CHECK_TRUE(hns.init(D, 8, 48, Metric::kCosine, kFlagUseApl, 20261204u, SignMode::kSplitMix64) == Status::kOk, "oom hnsw init");
+            CHECK_TRUE(hns.add_raw(X0.data(), nullptr, N0, 1) == Status::kOk, "oom hnsw base add");
+            int32_t oom_hits = 0;
+
+            for (int64_t step = 0; step <= 150; ++step) {
+                dot_sph_test::oom_set_fail_after(step);
+                Status st = hns.add_raw(X1.data(), nullptr, N1, (step % 2 == 0) ? 1 : 2);
+                dot_sph_test::oom_reset();
+
+                if (st == Status::kErrOutOfMem) {
+                    ++oom_hits;
+                    CHECK_TRUE(hns.ntotal == N0, "[AUD-02] HNSW ntotal must roll back to N0");
+                    CHECK_TRUE(hns.enter_node >= 0 && hns.enter_node < N0, "[AUD-02] HNSW enter_node in [0..N0)");
+                    for (int32_t u = 0; u < N0; ++u) {
+                        const uint8_t d0 = hns.deg0[static_cast<size_t>(u)];
+                        CHECK_TRUE(d0 <= hns.M0, "[AUD-02] HNSW deg0 <= M0");
+                        const int32_t* row = hns.adj0.data() + static_cast<size_t>(u) * hns.M0;
+                        for (uint8_t j = 0; j < d0; ++j) {
+                            CHECK_TRUE(row[j] >= 0 && row[j] < N0 && row[j] != u, "[AUD-02] ZERO dangling Layer-0 edges >= N0");
+                        }
+                        for (const auto& lv : hns.upper_adj[static_cast<size_t>(u)]) {
+                            for (int32_t nb : lv) {
+                                CHECK_TRUE(nb >= 0 && nb < N0 && nb != u, "[AUD-02] ZERO dangling upper edges >= N0");
+                            }
+                        }
+                    }
+                    // Save -> Load must pass 100% (AUD-02 previously returned -3 kErrCorrupt!)
+                    CHECK_TRUE(hns.save(p_hns.c_str()) == Status::kOk, "[AUD-02] HNSW save after OOM rollback");
+                    HnswIndex reloaded;
+                    CHECK_TRUE(reloaded.load(p_hns.c_str()) == Status::kOk && reloaded.ntotal == N0,
+                               "[AUD-02] HNSW load after OOM rollback must succeed");
+                    std::vector<int64_t> qids(5);
+                    std::vector<float> qsc(5);
+                    CHECK_TRUE(hns.search_raw(X0.data(), 1, 5, 32, 0, nullptr, 0, 1, qids.data(), qsc.data()) == Status::kOk,
+                               "[AUD-02] HNSW search after OOM rollback");
+                    for (int64_t id : qids) CHECK_TRUE(id >= 0 && id < N0, "[AUD-02] valid search IDs after OOM rollback");
+                } else {
+                    // Insertion succeeded past all allocations; reset to N0 for next step if needed
+                    CHECK_TRUE(st == Status::kOk && hns.ntotal == N0 + N1, "[AUD-02] HNSW clean success");
+                    break;
+                }
+            }
+            CHECK_TRUE(oom_hits >= 10, "[AUD-02] OOM fault injection must trigger >= 10 real rollbacks");
+            // Subsequent normal add after OOM recovery must succeed cleanly
+            if (hns.ntotal == N0) {
+                CHECK_TRUE(hns.add_raw(X1.data(), nullptr, N1, 2) == Status::kOk && hns.ntotal == N0 + N1,
+                           "[AUD-02] HNSW subsequent add after OOM recovery");
+                CHECK_TRUE(hns.save(p_hns.c_str()) == Status::kOk, "[AUD-02] HNSW final save");
+                HnswIndex r2;
+                CHECK_TRUE(r2.load(p_hns.c_str()) == Status::kOk && r2.ntotal == N0 + N1, "[AUD-02] HNSW final load");
+            }
+            std::remove(p_hns.c_str());
+        }
+
+        // 5b. IVF OOM rollback on staging flush() (including [C7-P1-1] post-train OOM!) AND trained add_raw()
+        {
+            const std::string p_ivf = test_tmp_path("oom_ivf.svdbivf");
+            IvfIndex ivf;
+            CHECK_TRUE(ivf.init(D, 4, Metric::kCosine, kFlagUseApl | kFlagLocalApl) == Status::kOk, "oom ivf init");
+            ivf.set_auto_train_threshold_safe(1000);
+            CHECK_TRUE(ivf.add_raw(X0.data(), nullptr, N0, 1) == Status::kOk, "oom ivf stage");
+            int32_t ivf_oom = 0;
+            for (int64_t step = 0; step <= 60; ++step) {
+                dot_sph_test::oom_set_fail_after(step);
+                Status st = ivf.flush(1);
+                dot_sph_test::oom_reset();
+                if (st == Status::kErrOutOfMem) {
+                    ++ivf_oom;
+                    // [C7-P1-1]: if flush() fails even AFTER train_raw_unlocked(), index MUST roll back to !is_trained()!
+                    CHECK_TRUE(!ivf.is_trained(), "[C7-P1-1] IVF must roll back is_trained()==false after flush OOM");
+                    CHECK_TRUE(ivf.ntotal == 0 && ivf.total_vectors_safe() == N0, "[C7-P1-1] IVF staging preserved on flush OOM");
+                } else {
+                    CHECK_TRUE(st == Status::kOk && ivf.ntotal == N0 && ivf.is_trained(), "[AUD-09] IVF flush recovered cleanly");
+                    break;
+                }
+            }
+            CHECK_TRUE(ivf_oom >= 10, "[C7-P1-1] IVF flush OOM (incl. post-train) must trigger >= 10 rollbacks");
+
+            // [C7-P1-1] Explicit ID-order preservation check: add(X0) -> post-train OOM in flush() -> add(X1) -> search(X0[0]) == ID 0!
+            {
+                IvfIndex ivf_ord;
+                CHECK_TRUE(ivf_ord.init(D, 4, Metric::kCosine, kFlagUseApl | kFlagLocalApl) == Status::kOk, "c7 ivf_ord init");
+                ivf_ord.set_auto_train_threshold_safe(1000);
+                CHECK_TRUE(ivf_ord.add_raw(X0.data(), nullptr, 64, 1) == Status::kOk, "c7 ivf_ord stage X0");
+                int32_t hit_step = -1;
+                for (int64_t step = 10; step <= 50; ++step) {
+                    dot_sph_test::oom_set_fail_after(step);
+                    Status st = ivf_ord.flush(1);
+                    dot_sph_test::oom_reset();
+                    if (st == Status::kErrOutOfMem) {
+                        hit_step = static_cast<int32_t>(step);
+                        CHECK_TRUE(!ivf_ord.is_trained() && ivf_ord.ntotal == 0 && ivf_ord.total_vectors_safe() == 64,
+                                   "[C7-P1-1] ivf_ord must remain untrained with 64 staged vectors");
+                    } else {
+                        break;
+                    }
+                }
+                CHECK_TRUE(hit_step >= 10, "[C7-P1-1] ivf_ord triggered late flush OOM");
+                if (!ivf_ord.is_trained()) {
+                    CHECK_TRUE(ivf_ord.add_raw(X1.data(), nullptr, 32, 1) == Status::kOk, "c7 ivf_ord stage X1");
+                    CHECK_TRUE(ivf_ord.flush(1) == Status::kOk, "c7 ivf_ord flush combined");
+                    CHECK_TRUE(ivf_ord.ntotal == 96, "[C7-P1-1] ivf_ord ntotal == 96");
+                    int64_t top_id = -1;
+                    float top_sc = 0.0f;
+                    CHECK_TRUE(ivf_ord.search_raw(X0.data(), 1, 1, 4, 0, 0, nullptr, 0, 1, &top_id, &top_sc) == Status::kOk, "c7 search X0[0]");
+                    CHECK_TRUE(top_id == 0, "[C7-P1-1] X0[0] MUST remain ID 0 (no silent ID swap with X1!)");
+                    CHECK_TRUE(ivf_ord.search_raw(X1.data(), 1, 1, 4, 0, 0, nullptr, 0, 1, &top_id, &top_sc) == Status::kOk, "c7 search X1[0]");
+                    CHECK_TRUE(top_id == 64, "[C7-P1-1] X1[0] MUST remain ID 64");
+                }
+            }
+
+            if (!ivf.is_trained()) {
+                CHECK_TRUE(ivf.flush(1) == Status::kOk && ivf.ntotal == N0, "[AUD-09] IVF post-OOM flush");
+            }
+            // Now test trained add_raw OOM rollback
+            for (int64_t step = 0; step <= 25; ++step) {
+                dot_sph_test::oom_set_fail_after(step);
+                Status st = ivf.add_raw(X1.data(), nullptr, N1, 1);
+                dot_sph_test::oom_reset();
+                if (st == Status::kErrOutOfMem) {
+                    CHECK_TRUE(ivf.ntotal == N0, "[AUD-09] IVF trained add_raw rolled back cleanly");
+                    CHECK_TRUE(ivf.save(p_ivf.c_str()) == Status::kOk, "[AUD-09] IVF save after OOM");
+                    IvfIndex rl;
+                    CHECK_TRUE(rl.load(p_ivf.c_str()) == Status::kOk && rl.ntotal == N0, "[AUD-09] IVF load after OOM");
+                } else {
+                    CHECK_TRUE(st == Status::kOk && ivf.ntotal == N0 + N1, "[AUD-09] IVF trained add succeeded");
+                    break;
+                }
+            }
+            std::remove(p_ivf.c_str());
+        }
+
+        // 5c. Flat OOM rollback with MIPS 4x rescale trigger
+        {
+            FlatIndex flt;
+            CHECK_TRUE(flt.init(D, Metric::kMips, kFlagUseApl) == Status::kOk, "oom flat init");
+            CHECK_TRUE(flt.add_raw(X0.data(), nullptr, N0, 1) == Status::kOk, "oom flat base");
+            const float scale_before = flt.mips_norm_scale;
+            std::vector<uint16_t> a4_before(flt.alpha4.data(), flt.alpha4.data() + N0);
+            std::vector<float> Xbig = X1;
+            for (float& v : Xbig) v *= 100.0f; // triggers 4x MIPS rescale path
+            int32_t flt_oom = 0;
+            for (int64_t step = 0; step <= 15; ++step) {
+                dot_sph_test::oom_set_fail_after(step);
+                Status st = flt.add_raw(Xbig.data(), nullptr, N1, 1);
+                dot_sph_test::oom_reset();
+                if (st == Status::kErrOutOfMem) {
+                    ++flt_oom;
+                    CHECK_TRUE(flt.ntotal == N0 && flt.mips_norm_scale == scale_before, "[AUD-09] Flat MIPS scale rolled back");
+                    CHECK_TRUE(std::memcmp(flt.alpha4.data(), a4_before.data(), static_cast<size_t>(N0) * sizeof(uint16_t)) == 0,
+                               "[AUD-09] Flat alpha4 bits untouched after OOM");
+                } else {
+                    CHECK_TRUE(st == Status::kOk && flt.ntotal == N0 + N1, "[AUD-09] Flat MIPS add succeeded");
+                    break;
+                }
+            }
+            CHECK_TRUE(flt_oom >= 2, "[AUD-09] Flat MIPS OOM exercised");
+        }
+        std::printf("  [PASS] v2.4.0 Engineering Audit Hardening (Runtime SIMD Parity + HWCAP/CPUID Masks, Concurrent Copy Snapshot, Q_D=P_D*D_s Matrix, C99 NaN/Inf, Real OOM Rollback)\n");
+    } else {
+        std::printf("  [PASS] v2.4.0 Engineering Audit Hardening (Runtime SIMD Parity + HWCAP/CPUID Masks, Concurrent Copy Snapshot, Q_D=P_D*D_s Matrix, C99 NaN/Inf [Sanitizer Mode])\n");
+    }
+}
+
+static void test_rc3_hardening_regressions() {
+    // 1. [RC2-P1-1] Concurrent 15-thread Paley cache race test across ALL 15 canonical `kSupportedPaleyM`!
+    {
+        std::atomic<bool> start_go{false};
+        std::atomic<int32_t> ok_threads{0};
+        std::vector<std::thread> workers;
+        workers.reserve(15);
+        for (int32_t idx = 0; idx < 15; ++idx) {
+            workers.emplace_back([&, idx]() {
+                while (!start_go.load(std::memory_order_acquire)) {}
+                const int32_t m = kSupportedPaleyM[idx];
+                const int32_t dim = (m == 1) ? 32 : (m * 32);
+                const float* p_first = get_paley2_matrix(m).data();
+                for (int it = 0; it < 4; ++it) {
+                    PaleyPlan pl;
+                    CHECK_TRUE(pl.init(dim, static_cast<uint32_t>(100 + idx), SignMode::kSplitMix64),
+                               "[RC2-P1-1] concurrent PaleyPlan::init");
+                    if (m > 1) {
+                        CHECK_TRUE(pl.hm_ptrs[0] == p_first, "[RC2-P1-1] stable Paley matrix pointer");
+                    }
+                    std::vector<float> x(static_cast<size_t>(dim), 0.0f);
+                    std::vector<float> y(static_cast<size_t>(dim), 0.0f);
+                    std::vector<float> rec(static_cast<size_t>(dim), 0.0f);
+                    std::vector<float> sc(static_cast<size_t>(dim), 0.0f);
+                    x[static_cast<size_t>(idx % dim)] = 1.0f;
+                    x[static_cast<size_t>((idx * 7 + 3) % dim)] = -0.5f;
+                    pl.transform_one_with_scratch(x.data(), y.data(), sc.data());
+                    pl.inverse_one_with_scratch(y.data(), rec.data(), sc.data());
+                    for (int32_t j = 0; j < dim; ++j) {
+                        CHECK_TRUE(std::fabs(rec[static_cast<size_t>(j)] - x[static_cast<size_t>(j)]) < 1e-4f,
+                                   "[RC2-P1-1] concurrent Paley exact inverse");
+                    }
+                }
+                ok_threads.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        start_go.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+        CHECK_TRUE(ok_threads.load() == 15, "[RC2-P1-1] all 15 Paley threads succeeded race-free");
+    }
+
+    // 2. [RC2-P2-3] Strong error safety: failed load()/view_mmap() on corrupt valid-CRC files preserves live index!
+    {
+        const int32_t D = 64, N = 32;
+        uint64_t rng = 0x5C3001ULL;
+        std::vector<float> X(static_cast<size_t>(N) * D);
+        for (float& v : X) v = rand_normal_approx(rng);
+
+        FlatIndex flt;
+        CHECK_TRUE(flt.init(D, Metric::kCosine, kFlagUseApl) == Status::kOk && flt.add_raw(X.data(), nullptr, N, 1) == Status::kOk, "rc3 flt");
+        IvfIndex ivf;
+        CHECK_TRUE(ivf.init(D, 4, Metric::kCosine, kFlagUseApl | kFlagLocalApl) == Status::kOk &&
+                   ivf.train_raw(X.data(), N, 4, 1) == Status::kOk &&
+                   ivf.add_raw(X.data(), nullptr, N, 1) == Status::kOk, "rc3 ivf");
+        HnswIndex hns;
+        CHECK_TRUE(hns.init(D, 8, 32, Metric::kCosine, kFlagUseApl) == Status::kOk &&
+                   hns.add_raw(X.data(), nullptr, N, 1) == Status::kOk, "rc3 hns");
+
+        auto write_bad_hdr = [](const std::string& p, const char magic[8], int32_t param5_bad) {
+            Svdb3Header hdr{};
+            std::memcpy(hdr.magic, magic, 8);
+            hdr.raw_dim = 64;
+            hdr.eff_dim = 64;
+            hdr.ntotal  = 4;
+            hdr.flags   = kFlagUseApl;
+            hdr.param1  = 8;
+            hdr.param2  = 16;
+            hdr.param3  = 32;
+            hdr.param4  = 0;
+            hdr.param5  = param5_bad; // e.g., 17 (> kMaxHnswLevel=16) or missing sections!
+            hdr.mips_norm_scale = 1.0f;
+            Svdb3Writer w;
+            CHECK_TRUE(w.write_atomic(p.c_str(), hdr) == Status::kOk, "write valid-CRC corrupt file");
+        };
+
+        const std::string p_bad_f = test_tmp_path("rc3_bad_flt.svdb3");
+        const std::string p_bad_i = test_tmp_path("rc3_bad_ivf.svdb3");
+        const std::string p_bad_h = test_tmp_path("rc3_bad_hns.svdb3");
+        write_bad_hdr(p_bad_f, "SVDB3FLT", 0);
+        write_bad_hdr(p_bad_i, "SVDB3IVF", 0);
+        write_bad_hdr(p_bad_h, "SVDB3HNS", 33); // also verifies kLoadMaxHnswLevel == 32 cap!
+
+        CHECK_TRUE(flt.load(p_bad_f.c_str()) == Status::kErrCorrupt &&
+                   flt.view_mmap(p_bad_f.c_str(), true) == Status::kErrCorrupt, "[RC2-P2-3] corrupt Flat rejected");
+        CHECK_TRUE(ivf.load(p_bad_i.c_str()) == Status::kErrCorrupt &&
+                   ivf.view_mmap(p_bad_i.c_str(), true) == Status::kErrCorrupt, "[RC2-P2-3] corrupt IVF rejected");
+        CHECK_TRUE(hns.load(p_bad_h.c_str()) == Status::kErrCorrupt &&
+                   hns.view_mmap(p_bad_h.c_str(), true) == Status::kErrCorrupt, "[RC2-P2-3] corrupt HNSW (lvl=33) rejected");
+
+        // All three live indices MUST remain completely intact and searchable!
+        int64_t oid = -1;
+        float osc = 0.0f;
+        CHECK_TRUE(flt.ntotal == N && flt.search_raw(X.data(), 1, 1, 0, 0, nullptr, 0, 1, &oid, &osc) == Status::kOk && oid == 0,
+                   "[RC2-P2-3] live FlatIndex preserved after failed load/mmap");
+        CHECK_TRUE(ivf.ntotal == N && ivf.search_raw(X.data(), 1, 1, 4, 0, 0, nullptr, 0, 1, &oid, &osc) == Status::kOk && oid == 0,
+                   "[RC2-P2-3] live IvfIndex preserved after failed load/mmap");
+        CHECK_TRUE(hns.ntotal == N && hns.search_raw(X.data(), 1, 1, 32, 0, nullptr, 0, 1, &oid, &osc) == Status::kOk && oid == 0,
+                   "[RC2-P2-3] live HnswIndex preserved after failed load/mmap");
+        std::remove(p_bad_f.c_str());
+        std::remove(p_bad_i.c_str());
+        std::remove(p_bad_h.c_str());
+
+        // 3. [RC2-P2-5] HNSW view_mmap binds kSecPinned0 zero-copy AND preserves it across view_mmap -> save -> load!
+        const std::string p_h1 = test_tmp_path("rc3_hns_pin1.svdb3");
+        const std::string p_h2 = test_tmp_path("rc3_hns_pin2.svdb3");
+        CHECK_TRUE(hns.save(p_h1.c_str()) == Status::kOk, "rc3 hns save p1");
+        HnswIndex h_mm;
+        CHECK_TRUE(h_mm.view_mmap(p_h1.c_str(), true) == Status::kOk, "rc3 hns mmap p1");
+        CHECK_TRUE(h_mm.pinned0.is_view() && h_mm.pinned0.size() == static_cast<size_t>(N),
+                   "[RC2-P2-5] HNSW view_mmap binds pinned0 zero-copy");
+        CHECK_TRUE(h_mm.save(p_h2.c_str()) == Status::kOk, "[RC2-P2-5] HNSW mmap-view save p2");
+        Svdb3Reader rd2;
+        CHECK_TRUE(rd2.open(p_h2.c_str(), "SVDB3HNS", true) == Status::kOk &&
+                   rd2.find_section(kSecPinned0) != nullptr,
+                   "[RC2-P2-5] HNSW mmap->save preserves kSecPinned0 section");
+        std::vector<uint8_t> pin_p2;
+        CHECK_TRUE(rd2.load_vec(kSecPinned0, pin_p2, true, static_cast<size_t>(N)) == Status::kOk &&
+                   std::memcmp(pin_p2.data(), hns.pinned0.data(), static_cast<size_t>(N)) == 0,
+                   "[RC2-P2-5] kSecPinned0 bytes bit-identical across mmap round-trip");
+        std::remove(p_h1.c_str());
+        std::remove(p_h2.c_str());
+
+        // 4. [RC2-P2-7] C99 dot_sph_flat_raw_buffers MUST reject mutable RAM index and allow immutable mmap only!
+        const std::string p_fm = test_tmp_path("rc3_flt_rawbuf.svdb3");
+        dot_sph_flat_t hf_mut = nullptr, hf_mm = nullptr;
+        CHECK_TRUE(dot_sph_flat_create(D, DOT_SPH_METRIC_COSINE, DOT_SPH_FLAG_USE_APL, 42u, DOT_SPH_SIGN_SPLITMIX64, &hf_mut) == DOT_SPH_OK, "rawbuf create");
+        CHECK_TRUE(dot_sph_flat_add(hf_mut, X.data(), nullptr, N, 1) == DOT_SPH_OK, "rawbuf add");
+        const uint8_t* p4 = nullptr;
+        const uint16_t* a4 = nullptr;
+        CHECK_TRUE(dot_sph_flat_raw_buffers(hf_mut, &p4, &a4, nullptr, nullptr, nullptr) == DOT_SPH_ERR_INVALID_ARG &&
+                   p4 == nullptr && a4 == nullptr,
+                   "[RC2-P2-7] dot_sph_flat_raw_buffers MUST reject mutable RAM index!");
+        CHECK_TRUE(dot_sph_flat_save(hf_mut, p_fm.c_str()) == DOT_SPH_OK, "rawbuf save");
+        CHECK_TRUE(dot_sph_flat_view_mmap(p_fm.c_str(), 1, &hf_mm) == DOT_SPH_OK, "rawbuf mmap");
+        CHECK_TRUE(dot_sph_flat_raw_buffers(hf_mm, &p4, &a4, nullptr, nullptr, nullptr) == DOT_SPH_OK &&
+                   p4 != nullptr && a4 != nullptr,
+                   "[RC2-P2-7] dot_sph_flat_raw_buffers succeeds zero-copy on immutable mmap index");
+        dot_sph_flat_destroy(hf_mm);
+        dot_sph_flat_destroy(hf_mut);
+        std::remove(p_fm.c_str());
+
+        // 5. [RC3-P1] Concurrent load() + add_raw() + search_raw() TSan linearizability check + DualStore COW resize!
+        {
+            const uint8_t src_bytes[4] = {11u, 22u, 33u, 44u};
+            DualStore<uint8_t> ds;
+            ds.bind_view(src_bytes, 4);
+            CHECK_TRUE(ds.is_view() && ds.size() == 4, "DualStore view bind");
+            ds.resize(6, 99u);
+            CHECK_TRUE(!ds.is_view() && ds.size() == 6 &&
+                       ds[0] == 11u && ds[1] == 22u && ds[2] == 33u && ds[3] == 44u &&
+                       ds[4] == 99u && ds[5] == 99u,
+                       "[RC3-P3] DualStore::resize on view must preserve existing bytes (COW)");
+
+            const std::string p_conc = test_tmp_path("rc4_conc_hns.svdb3");
+            CHECK_TRUE(hns.save(p_conc.c_str()) == Status::kOk, "rc4 conc save");
+            HnswIndex h_conc;
+            CHECK_TRUE(h_conc.load(p_conc.c_str()) == Status::kOk, "rc4 conc init load");
+            std::atomic<int32_t> conc_ready{0};
+            std::atomic<bool> stop_conc{false};
+            std::thread loader([&]() {
+                conc_ready.fetch_add(1, std::memory_order_release);
+                while (conc_ready.load(std::memory_order_acquire) < 3) { std::this_thread::yield(); }
+                for (int it = 0; it < 20; ++it) {
+                    CHECK_TRUE(h_conc.load(p_conc.c_str()) == Status::kOk, "[RC3-P1] concurrent load ok");
+                }
+                stop_conc.store(true, std::memory_order_release);
+            });
+            std::thread adder([&]() {
+                conc_ready.fetch_add(1, std::memory_order_release);
+                while (conc_ready.load(std::memory_order_acquire) < 3) { std::this_thread::yield(); }
+                while (!stop_conc.load(std::memory_order_acquire)) {
+                    CHECK_TRUE(h_conc.add_raw(X.data(), nullptr, 4, 1) == Status::kOk, "[RC3-P1] concurrent add ok");
+                }
+            });
+            std::thread reader([&]() {
+                conc_ready.fetch_add(1, std::memory_order_release);
+                while (conc_ready.load(std::memory_order_acquire) < 3) { std::this_thread::yield(); }
+                int64_t r_id = -1;
+                float r_sc = 0.0f;
+                while (!stop_conc.load(std::memory_order_acquire)) {
+                    CHECK_TRUE(h_conc.search_raw(X.data(), 1, 1, 16, 0, nullptr, 0, 1, &r_id, &r_sc) == Status::kOk,
+                               "[RC3-P1] concurrent search ok");
+                }
+            });
+            loader.join();
+            adder.join();
+            reader.join();
+            CHECK_TRUE(h_conc.ntotal >= N && ((h_conc.ntotal - N) % 4 == 0),
+                       "[RC3-P1] post-concurrency ntotal linearizable");
+            std::remove(p_conc.c_str());
+        }
+    }
+
+    std::printf("  [PASS] RC3/RC4 Hardening (15-Thread Paley call_once TSan, Linearizable load+add, HNSW mmap kSecPinned0, DualStore COW, RawBuf ReadOnly Gate)\n");
+}
 #endif
 
 int main() {
@@ -1640,9 +2327,12 @@ int main() {
     test_neon_deep_audit_regressions();
     test_c7_rerank_boundary_and_metadata_abi();
     test_v231_orth_e8_tight_clusters();
+    test_v240_engineering_audit_hardening();
+    test_rc3_hardening_regressions();
     std::printf("=== ALL STAGE 1 + STAGE 2 C++17 ENGINE & CONCURRENCY GATES PASSED 100%% ===\n");
 #else
     std::printf("=== ALL STAGE 1 C++17 GATES PASSED 100%% ===\n");
 #endif
+    std::fflush(stdout);
     return 0;
 }

@@ -1,14 +1,14 @@
 # DOT Spherical VecDB
 
-[![Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.25258596.svg)](https://doi.org/10.5281/zenodo.25258596) [![Hexagon](https://img.shields.io/badge/Hexagon-2612.00749v1-blue.svg)](https://hexagonmath.org/abs/2612.00749v1) [![License](https://img.shields.io/badge/License-Non--Commercial%20Research%20v1.0-orange.svg)](LICENSE)
+[![Zenodo](https://zenodo.org/badge/DOI/10.5281/zenodo.25258596.svg)](https://doi.org/10.5281/zenodo.25258596) [![Hexagon](https://img.shields.io/badge/Hexagon-2612.00749v1-blue.svg)](https://hexagonmath.org/2612.00749v1) [![License](https://img.shields.io/badge/License-Non--Commercial%20Research%20v1.0-orange.svg)](LICENSE)
 
 **[English README](README.md)** · **[Статья о релизе (RU)](article/ARTICLE_RU.md)** · **[Release Article (EN)](article/ARTICLE_EN.md)** · **[Техническая записка (RU)](docs/TECHNICAL_NOTE_RU.md)** · **[Technical Note (EN)](docs/TECHNICAL_NOTE_EN.md)** · **[Лицензия](LICENSE)**
 
-> **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/abs/2612.00749v1) · [Zenodo: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Теория (ТНР):** [Том I: 2612.00140v1](https://hexagonmath.org/abs/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/abs/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
+> **Автор:** И. М. Жук ([ORCID 0009-0003-1670-8388](https://orcid.org/0009-0003-1670-8388)) · **Препринт:** [Hexagon 2612.00749v1](https://hexagonmath.org/2612.00749v1) · [Zenodo: 10.5281/zenodo.25258596](https://doi.org/10.5281/zenodo.25258596) (Concept [10.5281/zenodo.24958495](https://doi.org/10.5281/zenodo.24958495)) · **Теория (ТНР):** [Том I: 2612.00140v1](https://hexagonmath.org/2612.00140v1) · [Том II: 2612.00141v1](https://hexagonmath.org/2612.00141v1) · [DOI: 10.5281/zenodo.23481643](https://doi.org/10.5281/zenodo.23481643)  
 > **Связанный релиз:** [Cuckoo v2 (Qwen3.8-27B)](https://github.com/Nondual-Observer/cuckoo-v2)  
 > **Патентная заявка РФ (ФИПС):** № 2026138011 (приоритет 06.12.2026). **No patent license is granted for commercial use.**
 
-**DOT Spherical VecDB v2.3.1** объединяет бездатасетный сферический 4-битный векторный кодек без дополнения нулями и автономный поисковый движок на чистом C++17 без внешних библиотек (ARM64 NEON, x86_64 AVX2, Windows MSVC и битово-эквивалентный переносимый C++17 за стабильным C99-интерфейсом на 73 функции). В комплекте три уровня чистого CPU-поиска (плоский, кластерный IVF и графовый HNSW), ортогонализованная по Граму-Шмидту 1-битная дооценка остатка $E_8$-240, бинарный контейнер `SVDB3` с прямым отображением в память (`mmap`) и готовые адаптеры для VIBE, VectorDBBench, ann-benchmarks и SISAP.
+**DOT Spherical VecDB v2.4.0** объединяет бездатасетный сферический 4-битный векторный кодек без дополнения нулями и автономный поисковый движок на чистом C++17 без внешних библиотек (runtime CPUID / HWCAP диспетчеризация между ARM64 NEON, x86_64 AVX2, Windows MSVC и битово-эквивалентным переносимым C++17 за стабильным C99-интерфейсом на 74 функции). В комплекте три уровня чистого CPU-поиска (плоский, кластерный IVF и графовый HNSW с транзакционным откатом при OOM), ортогонализованная по Граму-Шмидту 1-битная дооценка остатка $E_8$-240, бинарный контейнер `SVDB3` с прямым отображением в память (`mmap`) и проверкой целостности 64-битным FNV-1a, а также упакованные в пакет адаптеры для VIBE, VectorDBBench, ann-benchmarks и SISAP.
 
 - **Нулевой паддинг на 256 ширинах до 8192:** ортогональные матрицы Пэли II ($H_{12}, H_{20}, H_{52}$ и двухблочный шов) покрывают 384, 768, 1536, 2560, 3072, 5120 и 8192 без пустых координат, экономя 25 – 37,5% памяти против двоичного $2^k$ FWHT.
 - **Поиск на месте и полярный конус:** 16 уровней сетки хранятся в одном 128-битном SIMD-регистре без распаковки во float; вычитание полярного конуса поднимает полноту 4-битного поиска на 2 – 9 п.п., а опциональный 1-битный остаток $E_8$-240 доводит её до 97,3 – 97,5%.
@@ -65,9 +65,11 @@
 ## Установка и быстрый старт
 
 ```bash
-pip install .          # сборка нативного SIMD-модуля (ARM64 NEON / x86_64 AVX2 / переносимый C++17)
+pip install .                          # базовый пакет и py3-none wheel с runtime SIMD-диспетчеризацией
+pip install -e ".[dev,vectordbbench]"  # полное окружение разработки, адаптеров и всех тестов
 # Или автономная сборка C++17 и прогон тестов:
-make && make test      # компиляция с -Werror и запуск C++17 и Python тестов
+make && make test                      # компиляция с -Werror и запуск C++17 и Python тестов
+DOT_SPH_FORCE_PORTABLE=1 make test     # принудительный запуск переносимого C++17 ядра в рантайме
 ```
 
 ```python
@@ -86,15 +88,17 @@ ivf.add(vectors_fp32, n_threads=8)
 ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 ```
 
-Для встраивания в C, C++, Rust или Go доступен стабильный 73-символьный C99-интерфейс в [`include/dot_sph/c_api.h`](include/dot_sph/c_api.h) и подключение через CMake `add_subdirectory`.
+Для встраивания в C, C++, Rust или Go доступен стабильный 74-символьный C99-интерфейс в [`include/dot_sph/c_api.h`](include/dot_sph/c_api.h) и подключение через CMake `add_subdirectory`.
+
+Столбцы памяти в таблицах отражают логический объём буферов индекса (`payload_bytes`), а пиковый RSS процесса измеряется отдельно в [`benchmark_cli.py`](benchmark_cli.py). Для многопроцессной работы в Python рекомендуется использовать `spawn` или `forkserver` вместо POSIX fork во время активных операций с индексом.
 
 ## Состав репозитория
 
-- `include/dot_sph/` и `src/c_api.cpp`: модульное C++17 ядро (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`, `thread_pool.hpp`) и стабильный C99-интерфейс (`c_api.h`).
-- `spherical_index.py`, `paley_core.py` и `benchmark_cli.py`: Python-оболочка, эталонные преобразования Пэли II и консольный запуск замеров.
+- `include/dot_sph/` и `src/`: модульное C++17 ядро (`paley.hpp`, `simd_kernels.hpp`, `codec.hpp`, `io_mmap.hpp`, `flat_index.hpp`, `ivf_index.hpp`, `hnsw_index.hpp`, `thread_pool.hpp`), изолированные единицы runtime SIMD (`simd_dispatch.cpp`, `simd_neon.cpp`, `simd_avx2.cpp`) и стабильный 74-символьный C99-интерфейс (`c_api.h`, `c_api.cpp`).
+- `spherical_index.py`, `paley_core.py` и `benchmark_cli.py`: Python-оболочка (с побитным совпадением SplitMix64 с C++), эталонные преобразования Пэли II и консольный запуск замеров.
 - `article/` и `docs/`: полные релизные статьи ([RU](article/ARTICLE_RU.md), [EN](article/ARTICLE_EN.md)) и математические спецификации ([RU](docs/TECHNICAL_NOTE_RU.md), [EN](docs/TECHNICAL_NOTE_EN.md)).
-- `integrations/`: готовые адаптеры и контейнеры для VIBE, VectorDBBench, ann-benchmarks и SISAP.
-- `cards/`, `benchmarks/` и `tests/`: канонические графики, JSON-сертификаты замеров, C++17 и Python тесты.
+- `integrations/`: упакованные адаптеры и контейнеры для VIBE, VectorDBBench, ann-benchmarks и SISAP.
+- `cards/`, `benchmarks/`, `fuzz/` и `tests/`: канонические графики, JSON-сертификаты замеров, libFuzzer-цель для `SVDB3`, C++17 OOM/санитайзерные и Python тесты.
 
 ## Цитирование
 
@@ -102,7 +106,7 @@ ids, scores = ivf.search_batch(queries_fp32, top_k=10, nprobe=32, n_threads=8)
 @software{zhuk2026dotsphericalvecdb,
   author       = {Zhuk, Igor M.},
   title        = {DOT Spherical VecDB: Training-Free Paley Type-II Orthogonal Spherical Vector Codec and Zero-Unpack SIMD Engine},
-  version      = {2.3.0},
+  version      = {2.4.0},
   year         = {2026},
   doi          = {10.5281/zenodo.25258596},
   url          = {https://github.com/Nondual-Observer/dot-spherical-vecdb}

@@ -181,5 +181,7 @@ class DotSphericalVecDB(BaseANN):
 
     def __str__(self) -> str:
         tag = f"M={self.M},efc={self.ef_construction},ef={self._query_param}" if self.mode == "hnsw" else f"C={self.nlist},nprobe={self._query_param}"
+        if self.e8_residual or self.fp16_rerank or self.rerank_k > 0:
+            tag = f"{tag},rr={self.rerank_k}"
         extra = "+E8" if self.e8_residual else ("+FP16" if self.fp16_rerank else "")
         return f"DotSphericalVecDB({self.mode}{extra},{tag})"

@@ -2,7 +2,9 @@
 // =============================================================================
 // Persistent RAII ThreadPool with:
 //   1. Nested `parallel_for` inline fallback (`tls_in_worker`) — zero self-deadlock.
-//   2. POSIX `fork()` detection (`getpid()`) — safe in Python `multiprocessing`!
+//   2. POSIX `pthread_atfork` + atomic PID fast-path for post-fork pool re-init.
+//      NOTE: Per POSIX rules, for multi-threaded Python `multiprocessing`, prefer
+//      `spawn` or `forkserver` start methods over `fork()` during active index ops.
 //   3. Clean worker exception capture & rethrow.
 //   4. Reader-Writer concurrency primitives (`std::shared_mutex`).
 //
@@ -23,6 +25,7 @@
 #include <vector>
 
 #if !defined(_WIN32)
+  #include <pthread.h>
   #include <unistd.h>
 #endif
 
@@ -36,20 +39,66 @@ class ThreadPool {
 public:
     static ThreadPool& instance() {
 #if !defined(_WIN32)
-        static std::mutex inst_mtx;
-        static ThreadPool* current_pool = nullptr;
-        static pid_t current_pid = 0;
+        struct Registry {
+            std::mutex inst_mtx;
+            std::atomic<ThreadPool*> current_pool{nullptr};
+            std::atomic<pid_t> current_pid{0};
+            // Intrusive reachable root for parent pools abandoned after POSIX fork() (0 heap allocs; LSan-clean).
+            ThreadPool* abandoned_head{nullptr};
+
+            ~Registry() noexcept {
+                // Cleanly join workers belonging to THIS process at normal exit (prevents stray live
+                // threads during atexit / libtsan finalization) while never touching parent pools
+                // abandoned across POSIX fork().
+                ThreadPool* p = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(inst_mtx);
+                    if (current_pid.load(std::memory_order_relaxed) == ::getpid()) {
+                        p = current_pool.exchange(nullptr, std::memory_order_acq_rel);
+                        current_pid.store(0, std::memory_order_relaxed);
+                    }
+                }
+                try {
+                    delete p;
+                } catch (...) {
+                }
+            }
+        };
+        static Registry& reg = []() -> Registry& {
+            static Registry r;
+            return r;
+        }();
+        static std::once_flag atfork_once;
+        std::call_once(atfork_once, []() {
+            ::pthread_atfork(
+                []() { reg.inst_mtx.lock(); },
+                []() { reg.inst_mtx.unlock(); },
+                []() {
+                    // Child process: keep abandoned parent pool reachable for LSan without joining dead threads.
+                    if (ThreadPool* old_p = reg.current_pool.load(std::memory_order_relaxed)) {
+                        old_p->next_abandoned_ = reg.abandoned_head;
+                        reg.abandoned_head = old_p;
+                    }
+                    reg.current_pool.store(nullptr, std::memory_order_relaxed);
+                    reg.current_pid.store(0, std::memory_order_relaxed);
+                    reg.inst_mtx.unlock();
+                }
+            );
+        });
+
         const pid_t pid = ::getpid();
-        // Mutex-guarded PID check re-initializes an isolated worker pool if POSIX fork() occurred
-        std::lock_guard<std::mutex> lk(inst_mtx);
-        if (current_pool == nullptr || current_pid != pid) {
-            // NOTE: after POSIX fork(), the parent's worker threads do not exist in the
-            // child process, so destroying the inherited ThreadPool would hang on join().
-            // Allocating a fresh pool on fork cleanly isolates child workers!
-            current_pool = new ThreadPool();
-            current_pid = pid;
+        ThreadPool* p = reg.current_pool.load(std::memory_order_acquire);
+        if (p != nullptr && reg.current_pid.load(std::memory_order_acquire) == pid) {
+            return *p;
         }
-        return *current_pool;
+        std::lock_guard<std::mutex> lk(reg.inst_mtx);
+        p = reg.current_pool.load(std::memory_order_relaxed);
+        if (p == nullptr || reg.current_pid.load(std::memory_order_relaxed) != pid) {
+            p = new ThreadPool();
+            reg.current_pid.store(pid, std::memory_order_release);
+            reg.current_pool.store(p, std::memory_order_release);
+        }
+        return *p;
 #else
         static ThreadPool pool;
         return pool;
@@ -137,6 +186,7 @@ public:
 
 private:
     ThreadPool() = default;
+    ThreadPool* next_abandoned_{nullptr};
 
     static bool& in_worker_flag() noexcept {
         thread_local bool flag = false;
